@@ -729,6 +729,110 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn signed_reload_rejects_mislabeled_peer_keys_and_keeps_previous_snapshot() {
+        struct TestDir(std::path::PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TestDir(std::env::temp_dir().join(format!(
+            "vectis-peer-algorithm-{}",
+            hex::encode(crate::core::crypto::random_bytes(16).unwrap())
+        )));
+        std::fs::create_dir(&dir.0).unwrap();
+        let mut config = crate::core::config::test_app_config();
+        config.config_path = dir.0.join("config.json");
+        config.config_sign_path = dir.0.join("config.json.sig");
+        config.sqlite_path = dir.0.join("keys.db");
+        let pool = sqlx::sqlite::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&config.sqlite_path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../../db/sqlite_schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let output =
+            crate::ops::init::create_encrypted_init_output_json(&config.bootstrap_settings())
+                .unwrap();
+        let init_state = crate::ops::init::load_validated_init_state(
+            &config.bootstrap_settings(),
+            &output.json,
+            &output.encryption_key_hex,
+        )
+        .unwrap();
+        let internal_keys = Arc::new(Zeroizing::new(
+            InternalDerivedKeysState::from_init_state(&init_state).unwrap(),
+        ));
+        let public: serde_json::Value = serde_json::from_str(&output.public_json).unwrap();
+        let valid = json!({
+            "version": "v1", "routes": [], "permissions": [],
+            "remote_routes": [{
+                "name": "peer", "remote_kid": "a".repeat(64),
+                "remote_addr": "localhost:3002", "allowed_local_kids": ["*"],
+                "status": "active", "public_keys": public["keys"]
+            }]
+        });
+        let write_signed = |value: &serde_json::Value| {
+            let content = serde_json::to_string(value).unwrap();
+            let signature =
+                crate::ops::sign::sign_config_file(&init_state, &config.config_path, &content)
+                    .unwrap();
+            std::fs::write(&config.config_path, content).unwrap();
+            std::fs::write(
+                &config.config_sign_path,
+                serde_json::to_vec(&signature).unwrap(),
+            )
+            .unwrap();
+        };
+        let storage = StorageState::new(&config).await.unwrap();
+        let (keys_db_state, _) = crate::ops::keys::load_keys_db_state(&storage, &internal_keys)
+            .await
+            .unwrap()
+            .into_parts();
+        let state = HttpState::new(HttpStateInput {
+            config: Arc::new(config.clone()),
+            auth_state: auth::HttpAuthState::from_config(&config).unwrap(),
+            init_state: init_state.clone(),
+            internal_keys,
+            storage,
+            keys_db_state,
+            config_state: test_config_state("old.example:443"),
+            started_at: String::from("1782058090"),
+            metrics_handle: None,
+        });
+        write_signed(&valid);
+        assert_eq!(
+            state.reload_config_state().await.unwrap(),
+            ConfigReloadOutcome::Applied
+        );
+        let previous = state.config_snapshot().await;
+        assert_eq!(previous.remote_routes.len(), 1);
+        for (slot, algorithm) in [
+            ("eddsa", "Ed448"),
+            ("ml-dsa", "ML-DSA-65"),
+            ("ml-dsa", "ML-DSA-87"),
+            ("ml-kem", "ML-KEM-768"),
+            ("ml-kem", "ML-KEM-1024"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["remote_routes"][0]["public_keys"][slot]["alg"] = json!(algorithm);
+            write_signed(&invalid);
+            let err = state.reload_config_state().await.err().unwrap();
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("remote_routes.public_keys.{slot}."))
+            );
+            assert!(Arc::ptr_eq(&previous, &state.config_snapshot().await));
+        }
+    }
+
     fn test_config_state_with_permissions(
         final_app_addr: &str,
         permissions: crate::core::permissions::PermissionsState,

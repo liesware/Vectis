@@ -4,8 +4,6 @@ use crate::ops::keys;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const REMOTE_ROUTE_ML_KEM_SHARED_KEY_SIZE_BYTES: usize = 32;
-
 #[derive(Clone, Serialize)]
 pub struct RemoteRoute {
     remote_kid: String,
@@ -186,7 +184,7 @@ pub(crate) fn validate_remote_routes(
         )?;
         validate_allowed_local_kids(&route.allowed_local_kids, &local_kid_exists)?;
         if let Some(public_keys) = &route.public_keys {
-            validate_peer_public_keys(public_keys)?;
+            validate_peer_public_keys("remote_routes.public_keys", public_keys)?;
         }
 
         validated.push(RemoteRoute {
@@ -202,63 +200,19 @@ pub(crate) fn validate_remote_routes(
     Ok(validated)
 }
 
-pub(crate) fn validate_peer_public_keys(keys: &PeerPublicKeys) -> Result<(), DynError> {
-    validation::validate_allowed_value(
-        "remote_routes.public_keys.eddsa.alg",
-        &keys.eddsa.alg,
-        &["Ed25519", "Ed448"],
-    )?;
-    validation::validate_hex_field(
-        "remote_routes.public_keys.eddsa.public_key_der_hex",
-        &keys.eddsa.public_key_der_hex,
-    )?;
-    crypto::validate_der_public_key_hex(
-        "remote_routes.public_keys.eddsa.public_key_der_hex",
-        &keys.eddsa.public_key_der_hex,
-    )?;
-    validation::validate_allowed_value(
-        "remote_routes.public_keys.xecdh.alg",
-        &keys.xecdh.alg,
-        &["X25519", "X448"],
-    )?;
-    validation::validate_hex_field(
-        "remote_routes.public_keys.xecdh.public_key_hex",
-        &keys.xecdh.public_key_hex,
-    )?;
-    crypto::validate_x_key_agreement_public_key_hex(
-        "remote_routes.public_keys.xecdh.public_key_hex",
-        &keys.xecdh.alg,
-        &keys.xecdh.public_key_hex,
-    )?;
-    validation::validate_allowed_value(
-        "remote_routes.public_keys.ml-dsa.alg",
-        &keys.ml_dsa.alg,
-        &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
-    )?;
-    validation::validate_hex_field(
-        "remote_routes.public_keys.ml-dsa.public_key_der_hex",
-        &keys.ml_dsa.public_key_der_hex,
-    )?;
-    crypto::validate_der_public_key_hex(
-        "remote_routes.public_keys.ml-dsa.public_key_der_hex",
-        &keys.ml_dsa.public_key_der_hex,
-    )?;
-    validation::validate_allowed_value(
-        "remote_routes.public_keys.ml-kem.alg",
-        &keys.ml_kem.alg,
-        &["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"],
-    )?;
-    validation::validate_hex_field(
-        "remote_routes.public_keys.ml-kem.public_key_der_hex",
-        &keys.ml_kem.public_key_der_hex,
-    )?;
-    crypto::validate_ml_kem_public_key_hex(
-        "remote_routes.public_keys.ml-kem.public_key_der_hex",
-        &keys.ml_kem.public_key_der_hex,
-        REMOTE_ROUTE_ML_KEM_SHARED_KEY_SIZE_BYTES,
-    )?;
-
-    Ok(())
+pub(crate) fn validate_peer_public_keys(
+    prefix: &str,
+    keys: &PeerPublicKeys,
+) -> Result<(), DynError> {
+    crypto::validate_public_key_set(
+        prefix,
+        crypto::PublicKeySet {
+            eddsa: (&keys.eddsa.alg, &keys.eddsa.public_key_der_hex),
+            xecdh: (&keys.xecdh.alg, &keys.xecdh.public_key_hex),
+            ml_dsa: (&keys.ml_dsa.alg, &keys.ml_dsa.public_key_der_hex),
+            ml_kem: (&keys.ml_kem.alg, &keys.ml_kem.public_key_der_hex),
+        },
+    )
 }
 
 fn validate_allowed_local_kids(
@@ -394,6 +348,25 @@ mod tests {
             validate_remote_routes(vec![route_input(remote_kid, status, public_keys)], |_| true)
                 .unwrap();
         RemoteRoutesState::from_routes(validated)
+    }
+
+    #[test]
+    fn rejects_supported_algorithm_labels_that_do_not_match_the_der() {
+        for (field, algorithm) in [
+            ("eddsa", "Ed448"),
+            ("ml-dsa", "ML-DSA-65"),
+            ("ml-dsa", "ML-DSA-87"),
+            ("ml-kem", "ML-KEM-768"),
+            ("ml-kem", "ML-KEM-1024"),
+        ] {
+            let mut keys = valid_public_keys();
+            keys[field]["alg"] = json!(algorithm);
+            let routes = vec![route_input(&kid('a'), "active", Some(keys))];
+            assert!(
+                validate_remote_routes(routes, |_| true).is_err(),
+                "{field}: {algorithm}"
+            );
+        }
     }
 
     #[test]

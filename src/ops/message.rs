@@ -1014,8 +1014,11 @@ fn create_message_envelope(
         &recipient_xecdh_public_key,
     )?);
 
-    let ml_kem_public_key =
-        crypto::load_public_key_der_hex(&recipient_keys.keys.ml_kem.public_key_der_hex)?;
+    let ml_kem_public_key = crypto::load_public_key_der_hex(
+        "remote.keys.ml-kem.public_key_der_hex",
+        crypto::KeyExpectation::exact("remote.keys.ml-kem.alg", &recipient_keys.keys.ml_kem.alg)?,
+        &recipient_keys.keys.ml_kem.public_key_der_hex,
+    )?;
     let ml_kem_salt = Zeroizing::new(crypto::random_bytes_with_rng(&mut rng, 32)?);
     let ml_kem = crypto::encapsulate_ml_kem_shared_key_with_rng(
         &mut rng,
@@ -1084,8 +1087,14 @@ fn open_message_cipher(
     envelope: &ProtectedMessageToken,
 ) -> Result<Zeroizing<String>, DynError> {
     let payload = &envelope.payload;
-    let recipient_xecdh_private_key =
-        crypto::load_private_key_der_hex(recipient_key.keys().xecdh().private_key_der_hex())?;
+    let recipient_xecdh_private_key = crypto::load_private_key_der_hex(
+        "recipient.keys.xecdh.private_key_der_hex",
+        crypto::KeyExpectation::exact(
+            "recipient.keys.xecdh.variant",
+            recipient_key.keys().xecdh().variant(),
+        )?,
+        recipient_key.keys().xecdh().private_key_der_hex(),
+    )?;
     let ephemeral_public_key = hex::decode(&payload.kem.xecdh_ephemeral_public).map_err(|_| {
         crate::error::invalid_input("message.kem.xecdh_ephemeral_public is not valid hex")
     })?;
@@ -1095,8 +1104,14 @@ fn open_message_cipher(
         })?,
     );
 
-    let ml_kem_private_key =
-        crypto::load_private_key_der_hex(recipient_key.keys().ml_kem().private_key_der_hex())?;
+    let ml_kem_private_key = crypto::load_private_key_der_hex(
+        "recipient.keys.ml-kem.private_key_der_hex",
+        crypto::KeyExpectation::exact(
+            "recipient.keys.ml-kem.variant",
+            recipient_key.keys().ml_kem().variant(),
+        )?,
+        recipient_key.keys().ml_kem().private_key_der_hex(),
+    )?;
     let ml_kem_ciphertext = hex::decode(&payload.kem.ml_kem_ciphertext).map_err(|_| {
         crate::error::invalid_input("message.kem.ml_kem_ciphertext is not valid hex")
     })?;
@@ -1235,8 +1250,16 @@ fn sign_message_payload(
     let payload_text = std::str::from_utf8(&payload_bytes)?;
     let eddsa = sender_key.keys().eddsa();
     let ml_dsa = sender_key.keys().ml_dsa();
-    let eddsa_private_key = crypto::load_private_key_der_hex(eddsa.private_key_der_hex())?;
-    let ml_dsa_private_key = crypto::load_private_key_der_hex(ml_dsa.private_key_der_hex())?;
+    let eddsa_private_key = crypto::load_private_key_der_hex(
+        "sender.keys.eddsa.private_key_der_hex",
+        crypto::KeyExpectation::exact("sender.keys.eddsa.variant", eddsa.variant())?,
+        eddsa.private_key_der_hex(),
+    )?;
+    let ml_dsa_private_key = crypto::load_private_key_der_hex(
+        "sender.keys.ml-dsa.private_key_der_hex",
+        crypto::KeyExpectation::exact("sender.keys.ml-dsa.variant", ml_dsa.variant())?,
+        ml_dsa.private_key_der_hex(),
+    )?;
     let eddsa_signature = crypto::sign_message_with_rng(rng, &eddsa_private_key, payload_text)?;
     let ml_dsa_signature =
         crypto::sign_ml_dsa_message_with_rng(rng, &ml_dsa_private_key, payload_text)?;
@@ -1270,12 +1293,22 @@ fn verify_message_signatures(
 
     let payload_bytes = canonical::canonical_json_v1(&envelope.payload)?;
     let payload_text = std::str::from_utf8(&payload_bytes)?;
-    let eddsa_public_key =
-        crypto::load_public_key_der_hex(&sender_public_keys.keys.keys.eddsa.public_key_der_hex)
-            .map_err(|_| crate::error::invalid_input("sender eddsa public key is invalid"))?;
-    let ml_dsa_public_key =
-        crypto::load_public_key_der_hex(&sender_public_keys.keys.keys.ml_dsa.public_key_der_hex)
-            .map_err(|_| crate::error::invalid_input("sender ml-dsa public key is invalid"))?;
+    let eddsa_public_key = crypto::load_public_key_der_hex(
+        "remote.keys.eddsa.public_key_der_hex",
+        crypto::KeyExpectation::exact(
+            "remote.keys.eddsa.alg",
+            &sender_public_keys.keys.keys.eddsa.alg,
+        )?,
+        &sender_public_keys.keys.keys.eddsa.public_key_der_hex,
+    )?;
+    let ml_dsa_public_key = crypto::load_public_key_der_hex(
+        "remote.keys.ml-dsa.public_key_der_hex",
+        crypto::KeyExpectation::exact(
+            "remote.keys.ml-dsa.alg",
+            &sender_public_keys.keys.keys.ml_dsa.alg,
+        )?,
+        &sender_public_keys.keys.keys.ml_dsa.public_key_der_hex,
+    )?;
     let eddsa_signature = hex::decode(&envelope.signatures.eddsa.sig)
         .map_err(|_| crate::error::invalid_input("signatures.eddsa.sig is not valid hex"))?;
     let ml_dsa_signature = hex::decode(&envelope.signatures.ml_dsa.sig)
@@ -1399,68 +1432,16 @@ fn validate_remote_public_keys(remote_key: &RemotePublicKeys) -> Result<(), DynE
     validation::validate_host_port("remote.host", remote_key.host())?;
     keys::KeyId::parse(remote_key.kid())?;
     validation::validate_text_field("remote.info", &remote_key.info)?;
-    validation::validate_allowed_value(
-        "remote.keys.eddsa.alg",
-        &remote_key.keys.keys.eddsa.alg,
-        &["Ed25519", "Ed448"],
-    )?;
-    validation::validate_hex_field(
-        "remote.keys.eddsa.public_key_der_hex",
-        &remote_key.keys.keys.eddsa.public_key_der_hex,
-    )?;
-    validation::validate_allowed_value(
-        "remote.keys.xecdh.alg",
-        &remote_key.keys.keys.xecdh.alg,
-        &["X25519", "X448"],
-    )?;
-    validation::validate_hex_field(
-        "remote.keys.xecdh.public_key_hex",
-        &remote_key.keys.keys.xecdh.public_key_hex,
-    )?;
-    validation::validate_allowed_value(
-        "remote.keys.ml-dsa.alg",
-        &remote_key.keys.keys.ml_dsa.alg,
-        &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
-    )?;
-    validation::validate_hex_field(
-        "remote.keys.ml-dsa.public_key_der_hex",
-        &remote_key.keys.keys.ml_dsa.public_key_der_hex,
-    )?;
-    validation::validate_allowed_value(
-        "remote.keys.ml-kem.alg",
-        &remote_key.keys.keys.ml_kem.alg,
-        &["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"],
-    )?;
-    validation::validate_hex_field(
-        "remote.keys.ml-kem.public_key_der_hex",
-        &remote_key.keys.keys.ml_kem.public_key_der_hex,
-    )?;
-    validate_remote_public_key_material(remote_key)?;
-
-    Ok(())
-}
-
-fn validate_remote_public_key_material(remote_key: &RemotePublicKeys) -> Result<(), DynError> {
-    crypto::validate_der_public_key_hex(
-        "remote.keys.eddsa.public_key_der_hex",
-        &remote_key.keys.keys.eddsa.public_key_der_hex,
-    )?;
-    crypto::validate_x_key_agreement_public_key_hex(
-        "remote.keys.xecdh.public_key_hex",
-        &remote_key.keys.keys.xecdh.alg,
-        &remote_key.keys.keys.xecdh.public_key_hex,
-    )?;
-    crypto::validate_der_public_key_hex(
-        "remote.keys.ml-dsa.public_key_der_hex",
-        &remote_key.keys.keys.ml_dsa.public_key_der_hex,
-    )?;
-    crypto::validate_ml_kem_public_key_hex(
-        "remote.keys.ml-kem.public_key_der_hex",
-        &remote_key.keys.keys.ml_kem.public_key_der_hex,
-        HYBRID_SECRET_SIZE_BYTES,
-    )?;
-
-    Ok(())
+    let keys = &remote_key.keys.keys;
+    crypto::validate_public_key_set(
+        "remote.keys",
+        crypto::PublicKeySet {
+            eddsa: (&keys.eddsa.alg, &keys.eddsa.public_key_der_hex),
+            xecdh: (&keys.xecdh.alg, &keys.xecdh.public_key_hex),
+            ml_dsa: (&keys.ml_dsa.alg, &keys.ml_dsa.public_key_der_hex),
+            ml_kem: (&keys.ml_kem.alg, &keys.ml_kem.public_key_der_hex),
+        },
+    )
 }
 
 fn derive_message_key(
@@ -1609,6 +1590,37 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn messaging_peers_reject_mislabeled_der_with_remote_context() {
+        let config = config::test_app_config();
+        let output =
+            crate::ops::init::create_encrypted_init_output_json(&config.bootstrap_settings())
+                .unwrap();
+        let public: serde_json::Value = serde_json::from_str(&output.public_json).unwrap();
+        let peer: PeerPublicKeys = serde_json::from_value(public["keys"].clone()).unwrap();
+        let kid = "a".repeat(64);
+        assert!(remote_public_keys_from_peer("localhost:3000", &kid, &peer).is_ok());
+        for (slot, algorithm) in [
+            ("eddsa", "Ed448"),
+            ("ml-dsa", "ML-DSA-65"),
+            ("ml-dsa", "ML-DSA-87"),
+            ("ml-kem", "ML-KEM-768"),
+            ("ml-kem", "ML-KEM-1024"),
+        ] {
+            let mut altered = public["keys"].clone();
+            altered[slot]["alg"] = json!(algorithm);
+            let peer = serde_json::from_value(altered).unwrap();
+            let err = remote_public_keys_from_peer("localhost:3000", &kid, &peer)
+                .err()
+                .unwrap();
+            assert!(err.to_string().starts_with(&format!("remote.keys.{slot}.")));
+            assert!(
+                !err.to_string()
+                    .contains(public["keys"][slot]["public_key_der_hex"].as_str().unwrap())
+            );
+        }
+    }
 
     fn nonce_hex_for(cipher_alg: &str) -> String {
         let cipher = crypto::symmetric_cipher(cipher_alg).expect("test cipher must be supported");

@@ -255,6 +255,20 @@ retain their handles so cancellation remains correct on a different thread.
 
 ## Key Flow
 
+Asymmetric DER loaders require a `KeyExpectation`. Exact expectations compare
+the declared algorithm to the numeric OID returned by Botan; EdDSA and ML-DSA
+family expectations are reserved for compact-signature slots without variant
+metadata. `core::crypto::key_algorithm` owns the closed catalog. Human-readable
+Botan names do not identify ML-DSA/ML-KEM parameter sets reliably.
+
+Init, peer bundles, SLH-DSA files and operational material use exact checks.
+Operational checks run before cache publication in complete and lazy loads;
+invalid rows retain partial-load attribution and metrics. Administrative row
+authentication used by destroyed-key purge remains separate from operational
+algorithm validation. Identity checks do not replace public/private pair tests,
+raw X25519/X448 size checks, AEAD or context binding. Field prefixes come from
+the consuming boundary; no DER or backend error detail enters these diagnostics.
+
 `POST /keys` creates operational key material.
 
 The flow is:

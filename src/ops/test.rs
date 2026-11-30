@@ -22,5 +22,11 @@ fn build_test_output(
     key_material: &keys::OpsKeysOutput,
     aad: &str,
 ) -> Result<TestOutput, DynError> {
-    validate_key_material(config, key_material, aad, &config.plaintext_message)
+    validate_key_material(
+        config,
+        key_material,
+        aad,
+        &config.plaintext_message,
+        "opskeys.keys",
+    )
 }

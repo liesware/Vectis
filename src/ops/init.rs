@@ -170,7 +170,7 @@ fn validate_init_output(
     output: &InitOutput,
     aad: &str,
 ) -> Result<InitValidationOutput, DynError> {
-    validate_key_material(config, output, aad, &config.plaintext_message)
+    validate_key_material(config, output, aad, &config.plaintext_message, "init.keys")
 }
 
 pub fn load_validated_init_state(
@@ -269,7 +269,7 @@ pub fn load_validated_init_public_state(
             public_key_der_hex: output.keys.ml_kem.public_key_der_hex,
         },
     };
-    remote_routes::validate_peer_public_keys(&peer_keys)?;
+    remote_routes::validate_peer_public_keys("init public keys", &peer_keys)?;
 
     Ok(ValidatedInitPublicState {
         eddsa_public_key_der_hex: peer_keys.eddsa.public_key_der_hex,
@@ -359,6 +359,102 @@ mod tests {
         config.sender_hostname = String::from("node=a");
         let err = init_keys_aad(&config).expect_err("sender hostname delimiter must fail");
         assert!(err.to_string().contains("must not contain ';' or '='"));
+    }
+
+    #[test]
+    fn public_init_rejects_mislabeled_der_with_init_field_context() {
+        let output = create_encrypted_init_output_json(
+            &crate::core::config::test_app_config().bootstrap_settings(),
+        )
+        .unwrap();
+        let baseline: Value = serde_json::from_str(&output.public_json).unwrap();
+        for (slot, algorithm) in [
+            ("eddsa", "Ed448"),
+            ("ml-dsa", "ML-DSA-65"),
+            ("ml-dsa", "ML-DSA-87"),
+            ("ml-kem", "ML-KEM-768"),
+            ("ml-kem", "ML-KEM-1024"),
+        ] {
+            let mut altered = baseline.clone();
+            altered["keys"][slot]["alg"] = Value::String(algorithm.to_string());
+            let content = altered.to_string();
+            assert!(validate_init_public_artifact_encoding(&content).is_ok());
+            let err = load_validated_init_public_state(&content).err().unwrap();
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("init public keys.{slot}."))
+            );
+            assert!(
+                err.to_string()
+                    .contains("algorithm does not match key material")
+            );
+            assert!(!err.to_string().contains("remote_routes"));
+        }
+    }
+
+    fn rewrite_authenticated_init(
+        output: &EncryptedInitJsonOutput,
+        change: impl FnOnce(&mut InitOutput),
+    ) -> String {
+        let mut decrypted =
+            decrypt_encrypted_init_output(&output.json, &output.encryption_key_hex).unwrap();
+        change(&mut decrypted.output);
+        let plaintext = Zeroizing::new(serde_json::to_string(&*decrypted.output).unwrap());
+        let key = Zeroizing::new(hex::decode(&*output.encryption_key_hex).unwrap());
+        let nonce = crypto::random_bytes(config::INTERNAL_KEYS_NONCE_SIZE_BYTES).unwrap();
+        let ciphertext = crypto::encrypt_symmetric(
+            config::INTERNAL_KEYS_CIPHER,
+            &plaintext,
+            &key,
+            &nonce,
+            decrypted.aad.as_bytes(),
+        )
+        .unwrap();
+        serde_json::json!({"keys_enc":hex::encode(ciphertext), "nonce":hex::encode(nonce), "aad":decrypted.aad}).to_string()
+    }
+
+    #[test]
+    fn authenticated_private_init_checks_algorithm_identity_and_keeps_aliases() {
+        let settings = crate::core::config::test_app_config().bootstrap_settings();
+        let output = create_encrypted_init_output_json(&settings).unwrap();
+        for (slot, algorithm) in [
+            ("eddsa", "Ed448"),
+            ("ml-dsa", "ML-DSA-65"),
+            ("ml-kem", "ML-KEM-768"),
+            ("xecdh", "X448"),
+        ] {
+            let altered = rewrite_authenticated_init(&output, |material| match slot {
+                "eddsa" => material.keys.eddsa.variant = algorithm.to_string(),
+                "ml-dsa" => material.keys.ml_dsa.variant = algorithm.to_string(),
+                "ml-kem" => material.keys.ml_kem.variant = algorithm.to_string(),
+                "xecdh" => material.keys.xecdh.variant = algorithm.to_string(),
+                _ => unreachable!(),
+            });
+            let err = load_validated_init_state(&settings, &altered, &output.encryption_key_hex)
+                .err()
+                .unwrap();
+            assert!(err.to_string().starts_with(&format!("init.keys.{slot}.")));
+            assert!(
+                err.to_string()
+                    .contains("algorithm does not match key material")
+            );
+        }
+        let aliases = rewrite_authenticated_init(&output, |material| {
+            material.keys.ml_dsa.variant = "ML-DSA-4x4".to_string();
+            material.keys.ml_kem.variant = "MLKEM512".to_string();
+        });
+        assert!(load_validated_init_state(&settings, &aliases, &output.encryption_key_hex).is_ok());
+        let mut rng = crypto::new_rng().unwrap();
+        let other = crypto::create_eddsa_private_key_with_rng(&mut rng, "Ed25519").unwrap();
+        let wrong_public =
+            hex::encode(crypto::public_key_der(&crypto::public_key(&other).unwrap()).unwrap());
+        let mismatched_pair = rewrite_authenticated_init(&output, |material| {
+            material.keys.eddsa.public_key_der_hex = wrong_public
+        });
+        assert!(
+            load_validated_init_state(&settings, &mismatched_pair, &output.encryption_key_hex)
+                .is_err()
+        );
     }
 
     #[test]

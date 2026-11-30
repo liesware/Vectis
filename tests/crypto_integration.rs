@@ -92,7 +92,8 @@ fn generated_key_material_validates_end_to_end() {
 
     for case in PROFILE_CASES {
         let material = create_profile_material(case);
-        let validation = validate_key_material(&config, &material, aad, message).expect(case.name);
+        let validation = validate_key_material(&config, &material, aad, message, "fixture.keys")
+            .expect(case.name);
         let value = serde_json::to_value(validation).expect("validation output must serialize");
 
         assert_eq!(value["aad"], aad, "{}", case.name);
@@ -110,10 +111,19 @@ fn hybrid_kem_and_symmetric_encryption_compose() {
     for case in PROFILE_CASES {
         let material = create_profile_material(case);
         let keys = material.keys();
-        let xecdh_private_key =
-            crypto::load_private_key_der_hex(keys.xecdh().private_key_der_hex()).expect(case.name);
-        let ml_kem_private_key =
-            crypto::load_private_key_der_hex(keys.ml_kem().private_key_der_hex()).expect(case.name);
+        let xecdh_private_key = crypto::load_private_key_der_hex(
+            "fixture.xecdh.private",
+            crypto::KeyExpectation::exact("fixture.xecdh.variant", keys.xecdh().variant()).unwrap(),
+            keys.xecdh().private_key_der_hex(),
+        )
+        .expect(case.name);
+        let ml_kem_private_key = crypto::load_private_key_der_hex(
+            "fixture.ml_kem.private",
+            crypto::KeyExpectation::exact("fixture.ml_kem.variant", keys.ml_kem().variant())
+                .unwrap(),
+            keys.ml_kem().private_key_der_hex(),
+        )
+        .expect(case.name);
 
         let ephemeral_private_key =
             crypto::create_x_key_agreement_private_key(keys.xecdh().variant()).expect(case.name);
@@ -128,8 +138,13 @@ fn hybrid_kem_and_symmetric_encryption_compose() {
             crypto::agree_key(&xecdh_private_key, &ephemeral_public_key).expect(case.name);
         assert_eq!(sender_xecdh_shared, receiver_xecdh_shared, "{}", case.name);
 
-        let ml_kem_public_key =
-            crypto::load_public_key_der_hex(keys.ml_kem().public_key_der_hex()).expect(case.name);
+        let ml_kem_public_key = crypto::load_public_key_der_hex(
+            "fixture.ml_kem.public",
+            crypto::KeyExpectation::exact("fixture.ml_kem.variant", keys.ml_kem().variant())
+                .unwrap(),
+            keys.ml_kem().public_key_der_hex(),
+        )
+        .expect(case.name);
         let ml_kem_salt = crypto::random_bytes(32).expect(case.name);
         let ml_kem_encapsulation =
             crypto::encapsulate_ml_kem_shared_key(&ml_kem_public_key, &ml_kem_salt, 32)
@@ -190,11 +205,22 @@ fn hybrid_kem_and_symmetric_encryption_compose() {
 
 #[test]
 fn corrupt_public_material_fails_cleanly() {
-    assert!(crypto::validate_der_public_key_hex("public_key_der_hex", "aa").is_err());
+    assert!(
+        crypto::load_public_key_der_hex("public_key_der_hex", crypto::KeyExpectation::EdDsa, "aa")
+            .is_err()
+    );
     assert!(
         crypto::validate_x_key_agreement_public_key_hex("public_key_hex", "X25519", "aa").is_err()
     );
-    assert!(crypto::validate_ml_kem_public_key_hex("ml_kem_public_key_der_hex", "aa", 32).is_err());
+    assert!(
+        crypto::validate_ml_kem_public_key_hex(
+            "ml_kem_public_key_der_hex",
+            crypto::KeyExpectation::Exact(crypto::AsymmetricAlgorithm::MlKem512),
+            "aa",
+            32
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -260,10 +286,18 @@ fn signatures_reject_tampering() {
         let material = create_profile_material(case);
         let keys = material.keys();
 
-        let eddsa_private =
-            crypto::load_private_key_der_hex(keys.eddsa().private_key_der_hex()).expect(case.name);
-        let eddsa_public =
-            crypto::load_public_key_der_hex(keys.eddsa().public_key_der_hex()).expect(case.name);
+        let eddsa_private = crypto::load_private_key_der_hex(
+            "fixture.eddsa.private",
+            crypto::KeyExpectation::exact("fixture.eddsa.variant", keys.eddsa().variant()).unwrap(),
+            keys.eddsa().private_key_der_hex(),
+        )
+        .expect(case.name);
+        let eddsa_public = crypto::load_public_key_der_hex(
+            "fixture.eddsa.public",
+            crypto::KeyExpectation::exact("fixture.eddsa.variant", keys.eddsa().variant()).unwrap(),
+            keys.eddsa().public_key_der_hex(),
+        )
+        .expect(case.name);
         let eddsa_sig = crypto::sign_message(&eddsa_private, message).expect(case.name);
         assert!(
             is_verified(crypto::verify_message(&eddsa_public, message, &eddsa_sig)),
@@ -291,10 +325,20 @@ fn signatures_reject_tampering() {
             case.name
         );
 
-        let ml_dsa_private =
-            crypto::load_private_key_der_hex(keys.ml_dsa().private_key_der_hex()).expect(case.name);
-        let ml_dsa_public =
-            crypto::load_public_key_der_hex(keys.ml_dsa().public_key_der_hex()).expect(case.name);
+        let ml_dsa_private = crypto::load_private_key_der_hex(
+            "fixture.ml_dsa.private",
+            crypto::KeyExpectation::exact("fixture.ml_dsa.variant", keys.ml_dsa().variant())
+                .unwrap(),
+            keys.ml_dsa().private_key_der_hex(),
+        )
+        .expect(case.name);
+        let ml_dsa_public = crypto::load_public_key_der_hex(
+            "fixture.ml_dsa.public",
+            crypto::KeyExpectation::exact("fixture.ml_dsa.variant", keys.ml_dsa().variant())
+                .unwrap(),
+            keys.ml_dsa().public_key_der_hex(),
+        )
+        .expect(case.name);
         let ml_dsa_sig = crypto::sign_ml_dsa_message(&ml_dsa_private, message).expect(case.name);
         assert!(
             is_verified(crypto::verify_ml_dsa_message(
@@ -333,10 +377,20 @@ fn ml_kem_decapsulation_rejects_wrong_ciphertext() {
     for case in PROFILE_CASES {
         let material = create_profile_material(case);
         let keys = material.keys();
-        let public_key =
-            crypto::load_public_key_der_hex(keys.ml_kem().public_key_der_hex()).expect(case.name);
-        let private_key =
-            crypto::load_private_key_der_hex(keys.ml_kem().private_key_der_hex()).expect(case.name);
+        let public_key = crypto::load_public_key_der_hex(
+            "fixture.ml_kem.public",
+            crypto::KeyExpectation::exact("fixture.ml_kem.variant", keys.ml_kem().variant())
+                .unwrap(),
+            keys.ml_kem().public_key_der_hex(),
+        )
+        .expect(case.name);
+        let private_key = crypto::load_private_key_der_hex(
+            "fixture.ml_kem.private",
+            crypto::KeyExpectation::exact("fixture.ml_kem.variant", keys.ml_kem().variant())
+                .unwrap(),
+            keys.ml_kem().private_key_der_hex(),
+        )
+        .expect(case.name);
         let salt = crypto::random_bytes(32).expect(case.name);
         let encapsulation =
             crypto::encapsulate_ml_kem_shared_key(&public_key, &salt, 32).expect(case.name);

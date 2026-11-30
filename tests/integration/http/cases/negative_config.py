@@ -587,6 +587,40 @@ def _(ctx):
     require_config_sign_fails("remote routes invalid public key hex")
 
 
+def _mismatched_peer_algorithm(field, algorithm):
+    def run(ctx):
+        public_keys = _peer_public_keys(ctx)
+        public_keys[field]["alg"] = algorithm
+        ctx.set_remote_routes(
+            [
+                {
+                    "remote_kid": ctx.fixtures.key_id,
+                    "name": "mismatched peer algorithm",
+                    "remote_addr": host_from_base_url(ctx.base_url),
+                    "allowed_local_kids": [ctx.fixtures.key_id],
+                    "status": "active",
+                    "public_keys": public_keys,
+                }
+            ],
+            sign=False,
+        )
+        require_config_sign_fails(f"remote routes {field} label must match DER")
+
+    return run
+
+
+for _field, _algorithm in (
+    ("eddsa", "Ed448"),
+    ("ml-dsa", "ML-DSA-65"),
+    ("ml-dsa", "ML-DSA-87"),
+    ("ml-kem", "ML-KEM-768"),
+    ("ml-kem", "ML-KEM-1024"),
+):
+    cases(f"negative.config.peer-{_field}-{_algorithm}-der-mismatch")(
+        _mismatched_peer_algorithm(_field, _algorithm)
+    )
+
+
 @cases('negative.config.remote-routes-invalid-public-key-der')
 def _(ctx):
     public_keys = _peer_public_keys(ctx)

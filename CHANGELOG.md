@@ -8,6 +8,13 @@ manually for releases; the Git history remains the detailed engineering record.
 Future changes will be recorded here. v1.0.0 remains the first official release.
 
 ### Changed
+- Asymmetric key loading now checks the declared algorithm against the numeric
+  OID of public/private DER, including ML-DSA/ML-KEM parameter sets and the fixed
+  SLH-DSA variant. Previously accepted mismatched labels are rejected instead of
+  silently using the DER's algorithm. Init public-key errors now identify init
+  fields rather than remote routes. Valid formats and cryptographic outputs are
+  unchanged; authenticated destroyed-key purge remains available independently
+  of operational material validation.
 - Configuration error adapters now require an explicit `Internal` or `Storage`
   category. Causes supply sanitized diagnostics only, including when already
   typed as public errors; they no longer determine the operational category.

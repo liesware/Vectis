@@ -239,8 +239,16 @@ pub(crate) fn sign_compact_hybrid_payload<T: Serialize>(
     let header = URL_SAFE_NO_PAD.encode(canonical::canonical_json_v1(&header)?);
     let payload = URL_SAFE_NO_PAD.encode(canonical::canonical_json_v1(payload)?);
     let signing_input = format!("{header}.{payload}");
-    let eddsa_private_key = crypto::load_private_key_der_hex(eddsa.private_key_der_hex())?;
-    let ml_dsa_private_key = crypto::load_private_key_der_hex(ml_dsa.private_key_der_hex())?;
+    let eddsa_private_key = crypto::load_private_key_der_hex(
+        "signing.eddsa.private_key_der_hex",
+        crypto::KeyExpectation::exact("signing.eddsa.variant", eddsa.variant())?,
+        eddsa.private_key_der_hex(),
+    )?;
+    let ml_dsa_private_key = crypto::load_private_key_der_hex(
+        "signing.ml-dsa.private_key_der_hex",
+        crypto::KeyExpectation::exact("signing.ml-dsa.variant", ml_dsa.variant())?,
+        ml_dsa.private_key_der_hex(),
+    )?;
     let eddsa_signature = crypto::sign_message_with_rng(rng, &eddsa_private_key, &signing_input)?;
     let ml_dsa_signature =
         crypto::sign_ml_dsa_message_with_rng(rng, &ml_dsa_private_key, &signing_input)?;
@@ -271,6 +279,8 @@ where
         signature,
         eddsa.public_key_der_hex(),
         ml_dsa.public_key_der_hex(),
+        crypto::KeyExpectation::exact("signing.eddsa.variant", eddsa.variant())?,
+        crypto::KeyExpectation::exact("signing.ml-dsa.variant", ml_dsa.variant())?,
     )? {
         CompactSignatureVerification::Valid(payload) => Ok(payload),
         CompactSignatureVerification::Invalid(CompactSignatureFailure::MlDsaFailed) => Err(
@@ -294,6 +304,8 @@ where
         signature,
         eddsa_public_key_der_hex,
         ml_dsa_public_key_der_hex,
+        crypto::KeyExpectation::EdDsa,
+        crypto::KeyExpectation::MlDsa,
     )? {
         CompactSignatureVerification::Valid(payload) => Ok(payload),
         CompactSignatureVerification::Invalid(CompactSignatureFailure::MlDsaFailed) => Err(
@@ -309,6 +321,8 @@ fn verify_compact_hybrid_signature_with_public_keys<T>(
     signature: &str,
     eddsa_public_key_der_hex: &str,
     ml_dsa_public_key_der_hex: &str,
+    eddsa_expectation: crypto::KeyExpectation,
+    ml_dsa_expectation: crypto::KeyExpectation,
 ) -> Result<CompactSignatureVerification<T>, DynError>
 where
     T: DeserializeOwned + Serialize,
@@ -316,7 +330,11 @@ where
     let parts = split_compact_signature(signature)?;
     let signing_input = format!("{}.{}", parts.header, parts.payload);
 
-    let ml_dsa_public_key = crypto::load_public_key_der_hex(ml_dsa_public_key_der_hex)?;
+    let ml_dsa_public_key = crypto::load_public_key_der_hex(
+        "signature.ml-dsa.public_key_der_hex",
+        ml_dsa_expectation,
+        ml_dsa_public_key_der_hex,
+    )?;
     if !crypto::verify_ml_dsa_message(
         &ml_dsa_public_key,
         &signing_input,
@@ -327,7 +345,11 @@ where
         ));
     }
 
-    let eddsa_public_key = crypto::load_public_key_der_hex(eddsa_public_key_der_hex)?;
+    let eddsa_public_key = crypto::load_public_key_der_hex(
+        "signature.eddsa.public_key_der_hex",
+        eddsa_expectation,
+        eddsa_public_key_der_hex,
+    )?;
     if !crypto::verify_message(
         &eddsa_public_key,
         &signing_input,
@@ -477,6 +499,14 @@ pub(crate) fn verify_compact_timestamp_with_loaded_key(
         token,
         loaded_key.keys().eddsa().public_key_der_hex(),
         loaded_key.keys().ml_dsa().public_key_der_hex(),
+        crypto::KeyExpectation::exact(
+            "opskeys.keys.eddsa.variant",
+            loaded_key.keys().eddsa().variant(),
+        )?,
+        crypto::KeyExpectation::exact(
+            "opskeys.keys.ml-dsa.variant",
+            loaded_key.keys().ml_dsa().variant(),
+        )?,
     )?;
 
     match result {
@@ -497,10 +527,22 @@ pub fn verify_compact_timestamp_with_peer_keys(
     token: &CompactSignatureToken,
     peer: &PeerPublicKeys,
 ) -> Result<VerificationOutput, DynError> {
+    validation::validate_allowed_value(
+        "peer.public_keys.eddsa.alg",
+        &peer.eddsa.alg,
+        &["Ed25519", "Ed448"],
+    )?;
+    validation::validate_allowed_value(
+        "peer.public_keys.ml-dsa.alg",
+        &peer.ml_dsa.alg,
+        &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
+    )?;
     let result = verify_compact_timestamp_with_public_keys(
         token,
         &peer.eddsa.public_key_der_hex,
         &peer.ml_dsa.public_key_der_hex,
+        crypto::KeyExpectation::exact("peer.public_keys.eddsa.alg", &peer.eddsa.alg)?,
+        crypto::KeyExpectation::exact("peer.public_keys.ml-dsa.alg", &peer.ml_dsa.alg)?,
     )?;
 
     match result {
@@ -516,11 +558,15 @@ fn verify_compact_timestamp_with_public_keys(
     token: &CompactSignatureToken,
     eddsa_public_key_der_hex: &str,
     ml_dsa_public_key_der_hex: &str,
+    eddsa_expectation: crypto::KeyExpectation,
+    ml_dsa_expectation: crypto::KeyExpectation,
 ) -> Result<CompactSignatureVerification<TimestampPayload>, DynError> {
     verify_compact_hybrid_signature_with_public_keys(
         &token.signature,
         eddsa_public_key_der_hex,
         ml_dsa_public_key_der_hex,
+        eddsa_expectation,
+        ml_dsa_expectation,
     )
 }
 
@@ -675,6 +721,8 @@ mod tests {
             &token.signature,
             init_state.init_keys.keys().eddsa().public_key_der_hex(),
             init_state.init_keys.keys().ml_dsa().public_key_der_hex(),
+            crypto::KeyExpectation::EdDsa,
+            crypto::KeyExpectation::MlDsa,
         )
         .expect("compact signature must verify");
         assert!(matches!(verified, CompactSignatureVerification::Valid(_)));
@@ -690,6 +738,8 @@ mod tests {
             &segments.join("."),
             init_state.init_keys.keys().eddsa().public_key_der_hex(),
             init_state.init_keys.keys().ml_dsa().public_key_der_hex(),
+            crypto::KeyExpectation::EdDsa,
+            crypto::KeyExpectation::MlDsa,
         )
         .expect("well-formed tampered signature must be checked");
         let failure = match invalid_ml_dsa {

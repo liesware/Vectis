@@ -960,7 +960,12 @@ fn load_ops_key_from_row(
     internal_keys: &InternalDerivedKeysState,
     row: crate::core::storage::OpsKeyRow,
 ) -> Result<LoadedOpsKey, DynError> {
-    authenticate_ops_key_row(internal_keys, &row.kid, &row.keys, &row.properties)
+    let loaded = authenticate_ops_key_row(internal_keys, &row.kid, &row.keys, &row.properties)?;
+    crate::ops::key_validation::validate_key_material_algorithms(
+        &loaded.key_material,
+        "opskeys.keys",
+    )?;
+    Ok(loaded)
 }
 
 fn authenticate_ops_key_row(
@@ -1858,6 +1863,134 @@ mod tests {
             ml_dsa_variant: String::from("ML-DSA-44"),
             ml_kem_variant: String::from("ML-KEM-512"),
         }
+    }
+
+    fn authenticated_algorithm_row(
+        config: &config::AppConfig,
+        internal: &InternalDerivedKeysState,
+        change: impl FnOnce(&mut OpsKeysOutput),
+    ) -> crate::core::storage::OpsKeyRow {
+        let input = resolved_keys_input("algorithm-fixture");
+        let mut material = Zeroizing::new(create_stored_key_material(&input).unwrap());
+        change(&mut material);
+        let plaintext = Zeroizing::new(serde_json::to_string(&*material).unwrap());
+        let aad = ops_keys_aad(config, &input).unwrap();
+        let nonce = crypto::random_bytes(config::INTERNAL_KEYS_NONCE_SIZE_BYTES).unwrap();
+        let ciphertext =
+            encrypt_internal_payload(&plaintext, internal.db_key(), &nonce, &aad).unwrap();
+        let kid = create_key_id(&ciphertext).unwrap();
+        let keys = format!(
+            "{ciphertext}.{}.{}",
+            general_purpose::STANDARD.encode(nonce),
+            general_purpose::STANDARD.encode(aad)
+        );
+        let mut properties = create_ops_key_properties(&input);
+        properties.lifecycle.status = String::from("destroyed");
+        let properties_aad = ops_key_properties_aad(config, &input, &kid).unwrap();
+        let properties =
+            encrypt_ops_key_properties_payload(internal, &properties, &properties_aad).unwrap();
+        crate::core::storage::OpsKeyRow {
+            kid,
+            keys,
+            properties,
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_algorithm_mismatches_are_skipped_but_remain_purgeable() {
+        let mut config = config::test_app_config();
+        let init_output =
+            crate::ops::init::create_encrypted_init_output_json(&config.bootstrap_settings())
+                .unwrap();
+        let init = crate::ops::init::load_validated_init_state(
+            &config.bootstrap_settings(),
+            &init_output.json,
+            &init_output.encryption_key_hex,
+        )
+        .unwrap();
+        let internal = Arc::new(Zeroizing::new(
+            InternalDerivedKeysState::from_init_state(&init).unwrap(),
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "vectis-key-algorithm-{}.db",
+            hex::encode(crypto::random_bytes(16).unwrap())
+        ));
+        let pool = sqlx::sqlite::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../db/sqlite_schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        config.sqlite_path = path.clone();
+        let storage = StorageState::new(&config).await.unwrap();
+        let valid = authenticated_algorithm_row(&config, &internal, |_| {});
+        storage
+            .save_ops_keys(&valid.kid, &valid.keys, &valid.properties)
+            .await
+            .unwrap();
+        let mut invalid_kids = Vec::new();
+        for (slot, algorithm) in [
+            ("eddsa", "Ed448"),
+            ("xecdh", "X448"),
+            ("ml-dsa", "ML-DSA-65"),
+            ("ml-kem", "ML-KEM-768"),
+        ] {
+            let row = authenticated_algorithm_row(&config, &internal, |material| match slot {
+                "eddsa" => material.keys.eddsa.variant = algorithm.to_owned(),
+                "xecdh" => material.keys.xecdh.variant = algorithm.to_owned(),
+                "ml-dsa" => material.keys.ml_dsa.variant = algorithm.to_owned(),
+                "ml-kem" => material.keys.ml_kem.variant = algorithm.to_owned(),
+                _ => unreachable!(),
+            });
+            assert!(
+                authenticate_ops_key_row(&internal, &row.kid, &row.keys, &row.properties).is_ok()
+            );
+            let kid = row.kid.clone();
+            storage
+                .save_ops_keys(&row.kid, &row.keys, &row.properties)
+                .await
+                .unwrap();
+            let err = load_keys_db_entry(&storage, &internal, &kid)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(
+                err.downcast_ref::<crate::error::VectisError>(),
+                Some(crate::error::VectisError::InvalidInput(_))
+            ));
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("opskeys.keys.{slot}."))
+            );
+            assert!(!err.to_string().contains(&row.keys));
+            invalid_kids.push(kid);
+        }
+        let loaded = load_keys_db_state(&storage, &internal).await.unwrap();
+        assert_eq!(loaded.summary.total, 5);
+        assert_eq!(loaded.summary.loaded, 1);
+        assert_eq!(loaded.summary.decrypt_or_validate_failed, 4);
+        assert_eq!(loaded.summary.skipped(), 4);
+        assert!(loaded.state.get(&valid.kid).is_some());
+        assert!(
+            load_keys_db_entry(&storage, &internal, &valid.kid)
+                .await
+                .is_ok()
+        );
+        for kid in invalid_kids {
+            assert!(loaded.state.get(&kid).is_none());
+            let prepared = prepare_key_drop(&storage, &internal, &kid).await.unwrap();
+            let counts = prepared.execute(&storage).await.unwrap();
+            assert_eq!(counts.opskeys, 1);
+            assert!(storage.get_ops_keys(&kid).await.is_err());
+        }
+        drop(storage);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

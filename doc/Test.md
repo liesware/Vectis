@@ -9,6 +9,15 @@ and how to run the tests consistently.
 
 ## Testing Strategy
 
+Asymmetric identity tests cover every admitted algorithm with independent Botan
+fixtures and numeric OIDs. They retain each public/private DER while changing
+only the expected algorithm, including other parameter sets in the same family.
+Exact expectations and the EdDSA/ML-DSA compact-signature slots have separate
+matrices. Boundary regressions cover init, peers, operational cache loading and
+SLH-DSA; encrypted fixtures are authenticated so failures reach semantic checks
+rather than stopping at AEAD. Structural init/SLH fuzz targets deliberately do
+not load DER and therefore do not prove algorithm/material correspondence.
+
 `tests/config_contract.rs` classifies every registered environment variable by
 meaning, consumer and activation condition. Set equality against the production
 catalog makes an unclassified addition fail. Independent valid/invalid examples

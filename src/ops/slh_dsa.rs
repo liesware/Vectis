@@ -355,8 +355,11 @@ fn load_private(
         "SLH-DSA private key public_key_der_hex",
         &payload.public_key_der_hex,
     )?;
-    let private_key = crypto::load_private_key_der_hex(&payload.private_key_der_hex)
-        .map_err(|_| crate::error::invalid_input("SLH-DSA private key DER is invalid"))?;
+    let private_key = crypto::load_private_key_der_hex(
+        "SLH-DSA private key.private_key_der_hex",
+        crypto::KeyExpectation::Exact(crypto::AsymmetricAlgorithm::SlhDsaShake256s),
+        &payload.private_key_der_hex,
+    )?;
     let derived_public = crypto::public_key(&private_key)?;
     let derived_hex = hex::encode(crypto::public_key_der(&derived_public)?);
     if !crypto::constant_time_eq(
@@ -389,8 +392,11 @@ fn load_public(content: &str) -> Result<LoadedPublicKey, DynError> {
             "SLH-DSA public key kid does not match public key",
         ));
     }
-    let public_key = crypto::load_public_key_der_hex(&file.public_key_der_hex)
-        .map_err(|_| crate::error::invalid_input("SLH-DSA public key DER is invalid"))?;
+    let public_key = crypto::load_public_key_der_hex(
+        "SLH-DSA public key.public_key_der_hex",
+        crypto::KeyExpectation::Exact(crypto::AsymmetricAlgorithm::SlhDsaShake256s),
+        &file.public_key_der_hex,
+    )?;
     Ok(LoadedPublicKey {
         kid: file.kid,
         public_key,
@@ -570,6 +576,66 @@ mod tests {
             std::process::id(),
             validation::current_timestamp().expect("timestamp must be available")
         ))
+    }
+
+    #[test]
+    fn files_reject_other_der_algorithms_after_valid_metadata_and_binding() {
+        let encrypted = crate::ops::init::create_encrypted_init_output_json(
+            &crate::core::config::test_app_config().bootstrap_settings(),
+        )
+        .unwrap();
+        let init = crate::ops::init::load_validated_init_state(
+            &crate::core::config::test_app_config().bootstrap_settings(),
+            &encrypted.json,
+            &encrypted.encryption_key_hex,
+        )
+        .unwrap();
+        for (family, parameters) in [("Ed25519", ""), ("SLH-DSA", "SLH-DSA-SHAKE-128s")] {
+            let mut rng = crypto::new_rng().unwrap();
+            let private = botan::Privkey::create(family, parameters, &mut rng).unwrap();
+            let public = crypto::public_key(&private).unwrap();
+            let public_hex = hex::encode(crypto::public_key_der(&public).unwrap());
+            let kid = key_id(&public_hex).unwrap();
+            let public_file = PublicFile {
+                version: PUBLIC_FILE_VERSION.to_string(),
+                kid: kid.clone(),
+                algorithm: config::INTERNAL_SLH_DSA_VARIANT.to_string(),
+                public_key_der_hex: public_hex.clone(),
+                created_at: "1".to_string(),
+            };
+            let content = serde_json::to_string(&public_file).unwrap();
+            assert!(validate_public_key_file_encoding(&content).is_ok());
+            let err = load_public(&content).err().unwrap();
+            assert!(
+                err.to_string()
+                    .contains("algorithm does not match key material")
+            );
+            let private_der = Zeroizing::new(crypto::private_key_der(&private).unwrap());
+            let payload = Zeroizing::new(PrivatePayload {
+                version: PAYLOAD_VERSION.to_string(),
+                kid: kid.clone(),
+                algorithm: config::INTERNAL_SLH_DSA_VARIANT.to_string(),
+                private_key_der_hex: hex::encode(&*private_der),
+                public_key_der_hex: public_hex,
+                created_at: "1".to_string(),
+            });
+            let key = derive_file_key(&init).unwrap();
+            let aad = private_key_aad(&kid, "1").unwrap();
+            let file = PrivateFile {
+                version: PRIVATE_FILE_VERSION.to_string(),
+                kid,
+                algorithm: config::INTERNAL_SLH_DSA_VARIANT.to_string(),
+                created_at: "1".to_string(),
+                key_enc: encrypt_payload(&payload, &key, &aad).unwrap(),
+            };
+            let content = serde_json::to_string(&file).unwrap();
+            assert!(validate_private_key_file_encoding(&content).is_ok());
+            let err = load_private(&init, &content).err().unwrap();
+            assert!(
+                err.to_string()
+                    .contains("algorithm does not match key material")
+            );
+        }
     }
 
     #[test]

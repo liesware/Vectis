@@ -65,6 +65,7 @@ pub fn validate_key_material(
     output: &KeyMaterialOutput,
     aad: &str,
     message: &str,
+    prefix: &str,
 ) -> Result<KeyValidationOutput, DynError> {
     validation::validate_allowed_value(
         "hash.variant",
@@ -81,10 +82,10 @@ pub fn validate_key_material(
 
     let symmetric_valid =
         validate_symmetric_encryption(config, output.keys().symmetric(), message)?;
-    let eddsa_valid = validate_eddsa(output.keys().eddsa(), message)?;
-    let xecdh_valid = validate_xecdh(output.keys().xecdh())?;
-    let ml_dsa_valid = validate_ml_dsa(output.keys().ml_dsa(), message)?;
-    let ml_kem_valid = validate_ml_kem(output.keys().ml_kem())?;
+    let eddsa_valid = validate_eddsa(output.keys().eddsa(), message, prefix)?;
+    let xecdh_valid = validate_xecdh(output.keys().xecdh(), prefix)?;
+    let ml_dsa_valid = validate_ml_dsa(output.keys().ml_dsa(), message, prefix)?;
+    let ml_kem_valid = validate_ml_kem(output.keys().ml_kem(), prefix)?;
 
     ensure_valid("symmetric", symmetric_valid)?;
     ensure_valid("eddsa", eddsa_valid)?;
@@ -170,20 +171,100 @@ fn symmetric_cipher(algorithm: &str) -> Result<crypto::SymmetricCipherSpec, DynE
     })
 }
 
-fn validate_eddsa(keys: &VariantDerKeyPair, message: &str) -> Result<bool, DynError> {
-    validation::validate_allowed_value("eddsa.variant", keys.variant(), &["Ed25519", "Ed448"])?;
+fn material_expectation(
+    prefix: &str,
+    slot: &str,
+    name: &str,
+) -> Result<crypto::KeyExpectation, DynError> {
+    let field = format!("{prefix}.{slot}.variant");
+    let canonical = match slot {
+        "eddsa" => {
+            validation::validate_allowed_value(&field, name, &["Ed25519", "Ed448"])?;
+            name
+        }
+        "xecdh" => {
+            validation::validate_allowed_value(&field, name, &["X25519", "X448"])?;
+            name
+        }
+        "ml-dsa" => crypto::MlDsaVariant::from_name(name)
+            .ok_or_else(|| {
+                crate::error::invalid_input(format!("{field} algorithm is not supported"))
+            })?
+            .name(),
+        "ml-kem" => crypto::MlKemVariant::from_name(name)
+            .ok_or_else(|| {
+                crate::error::invalid_input(format!("{field} algorithm is not supported"))
+            })?
+            .name(),
+        _ => return Err(crate::error::internal("unsupported key material slot")),
+    };
+    crypto::KeyExpectation::exact(&field, canonical)
+}
 
-    let private_key = crypto::load_private_key_der_hex(keys.private_key_der_hex())?;
-    let public_key = crypto::load_public_key_der_hex(keys.public_key_der_hex())?;
+fn load_pair(
+    prefix: &str,
+    slot: &str,
+    keys: &VariantDerKeyPair,
+) -> Result<(botan::Privkey, botan::Pubkey), DynError> {
+    let expected = material_expectation(prefix, slot, keys.variant())?;
+    let private = crypto::load_private_key_der_hex(
+        &format!("{prefix}.{slot}.private_key_der_hex"),
+        expected,
+        keys.private_key_der_hex(),
+    )?;
+    let public = crypto::load_public_key_der_hex(
+        &format!("{prefix}.{slot}.public_key_der_hex"),
+        expected,
+        keys.public_key_der_hex(),
+    )?;
+    Ok((private, public))
+}
+
+pub(crate) fn validate_key_material_algorithms(
+    output: &KeyMaterialOutput,
+    prefix: &str,
+) -> Result<(), DynError> {
+    for (slot, keys) in [
+        ("eddsa", output.keys().eddsa()),
+        ("ml-dsa", output.keys().ml_dsa()),
+        ("ml-kem", output.keys().ml_kem()),
+    ] {
+        load_pair(prefix, slot, keys)?;
+    }
+    let keys = output.keys().xecdh();
+    let expected = material_expectation(prefix, "xecdh", keys.variant())?;
+    crypto::load_private_key_der_hex(
+        &format!("{prefix}.xecdh.private_key_der_hex"),
+        expected,
+        keys.private_key_der_hex(),
+    )?;
+    crypto::validate_x_key_agreement_public_key_hex(
+        &format!("{prefix}.xecdh.public_key_hex"),
+        keys.variant(),
+        keys.public_key_hex(),
+    )?;
+    Ok(())
+}
+
+fn validate_eddsa(keys: &VariantDerKeyPair, message: &str, prefix: &str) -> Result<bool, DynError> {
+    let (private_key, public_key) = load_pair(prefix, "eddsa", keys)?;
     let signature = crypto::sign_message(&private_key, message)?;
 
     Ok(crypto::verify_message(&public_key, message, &signature)?)
 }
 
-fn validate_xecdh(keys: &VariantKeyAgreementKeyPair) -> Result<bool, DynError> {
-    validation::validate_allowed_value("xecdh.variant", keys.variant(), &["X25519", "X448"])?;
-    let private_key = crypto::load_private_key_der_hex(keys.private_key_der_hex())?;
-    let public_key = hex::decode(keys.public_key_hex())?;
+fn validate_xecdh(keys: &VariantKeyAgreementKeyPair, prefix: &str) -> Result<bool, DynError> {
+    let expected = material_expectation(prefix, "xecdh", keys.variant())?;
+    let private_key = crypto::load_private_key_der_hex(
+        &format!("{prefix}.xecdh.private_key_der_hex"),
+        expected,
+        keys.private_key_der_hex(),
+    )?;
+    let public_key = crypto::validate_x_key_agreement_public_key_hex(
+        &format!("{prefix}.xecdh.public_key_hex"),
+        keys.variant(),
+        keys.public_key_hex(),
+    )?;
     let derived_public_key = crypto::key_agreement_public_key(&private_key)?;
     if derived_public_key != public_key {
         return Ok(false);
@@ -197,16 +278,12 @@ fn validate_xecdh(keys: &VariantKeyAgreementKeyPair) -> Result<bool, DynError> {
     Ok(shared_key.as_slice() == peer_shared_key.as_slice())
 }
 
-fn validate_ml_dsa(keys: &VariantDerKeyPair, message: &str) -> Result<bool, DynError> {
-    if crypto::MlDsaVariant::from_name(keys.variant()).is_none() {
-        return Err(crate::error::invalid_input(format!(
-            "invalid stored ml-dsa variant: {}",
-            keys.variant()
-        )));
-    }
-
-    let private_key = crypto::load_private_key_der_hex(keys.private_key_der_hex())?;
-    let public_key = crypto::load_public_key_der_hex(keys.public_key_der_hex())?;
+fn validate_ml_dsa(
+    keys: &VariantDerKeyPair,
+    message: &str,
+    prefix: &str,
+) -> Result<bool, DynError> {
+    let (private_key, public_key) = load_pair(prefix, "ml-dsa", keys)?;
     let signature = crypto::sign_ml_dsa_message(&private_key, message)?;
 
     Ok(crypto::verify_ml_dsa_message(
@@ -216,15 +293,13 @@ fn validate_ml_dsa(keys: &VariantDerKeyPair, message: &str) -> Result<bool, DynE
     )?)
 }
 
-fn validate_ml_kem(keys: &VariantDerKeyPair) -> Result<bool, DynError> {
+fn validate_ml_kem(keys: &VariantDerKeyPair, prefix: &str) -> Result<bool, DynError> {
     let variant = crypto::MlKemVariant::from_name(keys.variant()).ok_or_else(|| {
         crate::error::invalid_input(format!(
-            "invalid ML-KEM variant in key material: {}",
-            keys.variant()
+            "{prefix}.ml-kem.variant algorithm is not supported"
         ))
     })?;
-    let private_key = crypto::load_private_key_der_hex(keys.private_key_der_hex())?;
-    let public_key = crypto::load_public_key_der_hex(keys.public_key_der_hex())?;
+    let (private_key, public_key) = load_pair(prefix, "ml-kem", keys)?;
     let peer_private_key = crypto::create_ml_kem_private_key(&variant)?;
     let salt = Zeroizing::new(crypto::random_bytes(12)?);
     let shared_key_len = 32;

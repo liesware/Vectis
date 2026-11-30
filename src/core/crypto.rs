@@ -8,6 +8,9 @@ use botan::{
 use std::io::Read;
 use zeroize::Zeroizing;
 
+mod key_algorithm;
+pub use key_algorithm::{AsymmetricAlgorithm, KeyExpectation};
+
 pub fn encrypt_aes256_siv(key: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DynError> {
     let mut cipher = Cipher::new("AES-256/SIV", CipherDirection::Encrypt)?;
     cipher.set_key(key)?;
@@ -296,33 +299,42 @@ pub fn private_key_der_hex(private_key: &Privkey) -> Result<String, DynError> {
     Ok(hex::encode(&*private_key_der))
 }
 
-pub fn load_private_key_der(private_key_der: &[u8]) -> Result<Privkey, botan::Error> {
+fn load_private_key_der(private_key_der: &[u8]) -> Result<Privkey, botan::Error> {
     Privkey::load_der(private_key_der)
 }
 
-pub fn load_public_key_der(public_key_der: &[u8]) -> Result<Pubkey, botan::Error> {
+fn load_public_key_der(public_key_der: &[u8]) -> Result<Pubkey, botan::Error> {
     Pubkey::load_der(public_key_der)
 }
 
-pub fn load_private_key_der_hex(private_key_der_hex: &str) -> Result<Privkey, DynError> {
-    let private_key_der = Zeroizing::new(hex::decode(private_key_der_hex)?);
-
-    Ok(load_private_key_der(&private_key_der)?)
+pub fn load_private_key_der_hex(
+    field: &str,
+    expectation: KeyExpectation,
+    private_key_der_hex: &str,
+) -> Result<Privkey, DynError> {
+    let private_key_der =
+        Zeroizing::new(hex::decode(private_key_der_hex).map_err(|_| {
+            crate::error::invalid_input(format!("{field} is not valid hexadecimal"))
+        })?);
+    let key = load_private_key_der(&private_key_der).map_err(|_| {
+        crate::error::invalid_input(format!("{field} is not a valid DER private key"))
+    })?;
+    expectation.check_oid(field, key.oid())?;
+    Ok(key)
 }
 
-pub fn load_public_key_der_hex(public_key_der_hex: &str) -> Result<Pubkey, DynError> {
-    let public_key_der = hex::decode(public_key_der_hex)?;
-
-    Ok(load_public_key_der(&public_key_der)?)
-}
-
-pub fn validate_der_public_key_hex(
-    field_name: &str,
+pub fn load_public_key_der_hex(
+    field: &str,
+    expectation: KeyExpectation,
     public_key_der_hex: &str,
 ) -> Result<Pubkey, DynError> {
-    load_public_key_der_hex(public_key_der_hex).map_err(|err| {
-        crate::error::invalid_input(format!("{field_name} is not a valid public key: {err}"))
-    })
+    let public_key_der = hex::decode(public_key_der_hex)
+        .map_err(|_| crate::error::invalid_input(format!("{field} is not valid hexadecimal")))?;
+    let key = load_public_key_der(&public_key_der).map_err(|_| {
+        crate::error::invalid_input(format!("{field} is not a valid DER public key"))
+    })?;
+    expectation.check_oid(field, key.oid())?;
+    Ok(key)
 }
 
 pub fn sign_message(private_key: &Privkey, message: &str) -> Result<Vec<u8>, botan::Error> {
@@ -381,7 +393,9 @@ pub fn validate_x_key_agreement_public_key_hex(
     algorithm: &str,
     public_key_hex: &str,
 ) -> Result<Vec<u8>, DynError> {
-    let public_key = hex::decode(public_key_hex)?;
+    let public_key = hex::decode(public_key_hex).map_err(|_| {
+        crate::error::invalid_input(format!("{field_name} is not valid hexadecimal"))
+    })?;
     let expected_size = match algorithm {
         "X25519" => 32,
         "X448" => 56,
@@ -565,15 +579,62 @@ pub fn encapsulate_ml_kem_shared_key_with_rng(
 
 pub fn validate_ml_kem_public_key_hex(
     field_name: &str,
+    expectation: KeyExpectation,
     public_key_der_hex: &str,
     shared_key_len: usize,
 ) -> Result<(), DynError> {
-    let public_key = validate_der_public_key_hex(field_name, public_key_der_hex)?;
+    let public_key = load_public_key_der_hex(field_name, expectation, public_key_der_hex)?;
     let salt = Zeroizing::new(random_bytes(32)?);
-    encapsulate_ml_kem_shared_key(&public_key, &salt, shared_key_len).map_err(|err| {
-        crate::error::invalid_input(format!("{field_name} cannot encapsulate: {err}"))
-    })?;
+    encapsulate_ml_kem_shared_key(&public_key, &salt, shared_key_len)
+        .map_err(|_| crate::error::invalid_input(format!("{field_name} cannot encapsulate")))?;
 
+    Ok(())
+}
+
+pub(crate) struct PublicKeySet<'a> {
+    pub eddsa: (&'a str, &'a str),
+    pub xecdh: (&'a str, &'a str),
+    pub ml_dsa: (&'a str, &'a str),
+    pub ml_kem: (&'a str, &'a str),
+}
+
+pub(crate) fn validate_public_key_set(
+    prefix: &str,
+    keys: PublicKeySet<'_>,
+) -> Result<(), DynError> {
+    use crate::core::validation;
+    for (slot, (algorithm, value), allowed) in [
+        ("eddsa", keys.eddsa, &["Ed25519", "Ed448"][..]),
+        (
+            "ml-dsa",
+            keys.ml_dsa,
+            &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"][..],
+        ),
+        (
+            "ml-kem",
+            keys.ml_kem,
+            &["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"][..],
+        ),
+    ] {
+        let field = format!("{prefix}.{slot}");
+        validation::validate_allowed_value(&format!("{field}.alg"), algorithm, allowed)?;
+        let expectation = KeyExpectation::exact(&format!("{field}.alg"), algorithm)?;
+        let material_field = format!("{field}.public_key_der_hex");
+        validation::validate_hex_field(&material_field, value)?;
+        if slot == "ml-kem" {
+            validate_ml_kem_public_key_hex(&material_field, expectation, value, 32)?;
+        } else {
+            load_public_key_der_hex(&material_field, expectation, value)?;
+        }
+    }
+    let field = format!("{prefix}.xecdh");
+    validation::validate_allowed_value(&format!("{field}.alg"), keys.xecdh.0, &["X25519", "X448"])?;
+    validation::validate_hex_field(&format!("{field}.public_key_hex"), keys.xecdh.1)?;
+    validate_x_key_agreement_public_key_hex(
+        &format!("{field}.public_key_hex"),
+        keys.xecdh.0,
+        keys.xecdh.1,
+    )?;
     Ok(())
 }
 
