@@ -1592,6 +1592,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn delivery_errors_preserve_remote_unreachable_classification() {
+        for peer in [true, false] {
+            let source = crate::error::internal("invalid remote JSON response at line 1 column 42");
+            let error = if peer {
+                recipient_delivery_error("localhost:3000", source)
+            } else {
+                final_app_delivery_error("localhost:3000", "/delivery", source)
+            };
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(crate::error::VectisError::RemoteUnreachable(_))
+            ));
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid remote JSON response at line 1 column 42")
+            );
+            assert!(error.source().is_none());
+        }
+    }
+
+    #[test]
     fn messaging_peers_reject_mislabeled_der_with_remote_context() {
         let config = config::test_app_config();
         let output =

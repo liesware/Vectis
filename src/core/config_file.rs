@@ -213,44 +213,6 @@ pub fn load_config_state(
     load_config_file(&config.config_path, verify_config, config, &hooks)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn reload_config_state(
-    config: &config::AppConfig,
-    verify_config: impl Fn(&Path, &str) -> Result<(), DynError>,
-    is_loaded_kid: impl Fn(&str) -> bool,
-    derive_fpe_key: impl Fn(fpe::FpeKeyDerivationRequest<'_>) -> Result<Zeroizing<Vec<u8>>, DynError>,
-    derive_tokenization_keys: impl Fn(
-        tokenization::TokenizationKeyDerivationRequest<'_>,
-    ) -> Result<tokenization::DerivedTokenizationKeys, DynError>,
-    hash_algorithm_for_kid: impl Fn(&str) -> Result<String, DynError>,
-    derive_mac_key: impl Fn(mac::MacKeyDerivationRequest<'_>) -> Result<mac::DerivedMacKey, DynError>,
-    derive_commitment_key: impl Fn(
-        commitments::CommitmentKeyDerivationRequest<'_>,
-    ) -> Result<commitments::DerivedCommitmentKey, DynError>,
-    derive_sharing_key: impl Fn(
-        sharing::SharingKeyDerivationRequest<'_>,
-    ) -> Result<sharing::DerivedSharingKey, DynError>,
-    derive_fpe_auth_key: impl Fn(
-        fpe::FpeKeyDerivationRequest<'_>,
-    ) -> Result<Zeroizing<Vec<u8>>, DynError>,
-    derive_deterministic_key: impl Fn(
-        deterministic_tokenization::DeterministicTokenKeyDerivationRequest<'_>,
-    ) -> Result<Zeroizing<Vec<u8>>, DynError>,
-) -> Result<ConfigState, DynError> {
-    let hooks = ConfigValidationHooks {
-        is_loaded_kid: &is_loaded_kid,
-        derive_fpe_key: &derive_fpe_key,
-        derive_tokenization_keys: &derive_tokenization_keys,
-        hash_algorithm_for_kid: &hash_algorithm_for_kid,
-        derive_mac_key: &derive_mac_key,
-        derive_commitment_key: &derive_commitment_key,
-        derive_sharing_key: &derive_sharing_key,
-        derive_fpe_auth_key: &derive_fpe_auth_key,
-        derive_deterministic_key: &derive_deterministic_key,
-    };
-    load_config_file(&config.config_path, verify_config, config, &hooks)
-}
-
 fn load_config_file(
     path: &Path,
     verify_config: impl Fn(&Path, &str) -> Result<(), DynError>,
@@ -839,9 +801,12 @@ mod tests {
     }
 
     #[test]
-    fn reload_config_state_returns_empty_when_missing() {
-        let config = test_config(unique_path("reload_missing"));
-        let state = reload_config_state(
+    fn load_config_state_uses_defaults_after_file_removal() {
+        let path = unique_path("removed_config");
+        fs::write(&path, r#"{"version":"v1"}"#).unwrap();
+        fs::remove_file(&path).unwrap();
+        let config = test_config(path);
+        let state = load_config_state(
             &config,
             |_, _| Ok(()),
             |_| true,
@@ -863,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_config_state_propagates_verify_error() {
+    fn load_config_state_propagates_invalid_signature() {
         let path = unique_path("reload_verify_err");
         fs::write(
             &path,
@@ -871,7 +836,7 @@ mod tests {
         )
         .unwrap();
         let config = test_config(path.clone());
-        let result = reload_config_state(
+        let result = load_config_state(
             &config,
             |_, _| Err(crate::error::invalid_signature("bad signature")),
             |_| true,
@@ -889,11 +854,15 @@ mod tests {
             |_| Ok(zeroize::Zeroizing::new(vec![7; 64])),
         );
         let _ = fs::remove_file(&path);
-        assert!(result.is_err());
+        let error = result.err().unwrap();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(crate::error::VectisError::InvalidSignature(_))
+        ));
     }
 
     #[test]
-    fn reload_config_state_rejects_oversized_config_file() {
+    fn load_config_state_rejects_oversize_before_signature_verification() {
         let path = unique_path("oversized_config");
         let file = fs::File::create(&path).unwrap();
         file.set_len(config::CONFIG_FILE_MAX_SIZE_BYTES + 1)
@@ -901,9 +870,9 @@ mod tests {
         drop(file);
 
         let config = test_config(path.clone());
-        let result = reload_config_state(
+        let result = load_config_state(
             &config,
-            |_, _| Ok(()),
+            |_, _| panic!("oversized config must be rejected before signature verification"),
             |_| true,
             |_| Ok(dummy_fpe_key()),
             |_| Ok(dummy_tokenization_keys()),

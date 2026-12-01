@@ -9,6 +9,8 @@ use tokio::sync::RwLock;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod app;
+#[cfg(test)]
+mod audit_tests;
 mod auth;
 mod commitments;
 mod config;
@@ -210,6 +212,7 @@ pub struct HttpState {
     key_loads: Arc<key_load::KeyLoadSingleflight>,
     config_state: Arc<RwLock<ConfigSnapshot>>,
     metrics_handle: Option<Arc<PrometheusHandle>>,
+    audit_runtime: Arc<crate::core::audit_chain::AuditRuntime>,
 }
 
 struct HttpStateInput {
@@ -222,6 +225,7 @@ struct HttpStateInput {
     config_state: ConfigState,
     started_at: String,
     metrics_handle: Option<Arc<PrometheusHandle>>,
+    audit_runtime: Arc<crate::core::audit_chain::AuditRuntime>,
 }
 
 impl HttpState {
@@ -237,6 +241,7 @@ impl HttpState {
             key_loads: Arc::new(key_load::KeyLoadSingleflight::new()),
             config_state: Arc::new(RwLock::new(Arc::new(Zeroizing::new(input.config_state)))),
             metrics_handle: input.metrics_handle,
+            audit_runtime: input.audit_runtime,
         }
     }
 
@@ -332,7 +337,7 @@ impl HttpState {
         let config = Arc::clone(&self.config);
         let init_state = (*self.init_state).clone();
         let reload_result = blocking::spawn_blocking_unbounded(move || {
-            crate::core::config_file::reload_config_state(
+            crate::core::config_file::load_config_state(
                 &config,
                 |config_path, config_content| {
                     let config_sign_path = crate::core::config_file::config_signature_path(
@@ -607,10 +612,7 @@ pub fn router(state: HttpState) -> Router {
 
     debug_assert!(state.key_material_loaded());
 
-    Router::new()
-        .route("/healthz/startup", get(health::startup_endpoint))
-        .route("/healthz/live", get(health::live_endpoint))
-        .route("/healthz/ready", get(health::ready_endpoint))
+    let audited = Router::new()
         .route("/time/attest", post(time::attest_endpoint))
         .route("/metrics", get(metrics::metrics_endpoint))
         .route("/self-test/keys/{kid}", get(test::test_endpoint))
@@ -623,10 +625,7 @@ pub fn router(state: HttpState) -> Router {
         .route("/routes", get(routes::list_endpoint))
         .route("/remote-routes", get(remote_routes::list_endpoint))
         .route("/permissions", get(permissions::list_endpoint))
-        .route(
-            "/keys",
-            get(keys::list_endpoint).post(keys::create_endpoint),
-        )
+        .route("/keys", post(keys::create_endpoint))
         .route("/sign/verification", post(sign::sign_verification_endpoint))
         .route("/sign/{kid}", post(sign::sign_endpoint))
         .route("/fpe/encrypt/batch/{kid}", post(fpe_encrypt_batch))
@@ -696,7 +695,6 @@ pub fn router(state: HttpState) -> Router {
         .route("/commit/{kid}", post(commitments::create_endpoint))
         .route("/shares/split/{kid}", post(sharing::split_endpoint))
         .route("/shares/combine", post(sharing::combine_endpoint))
-        .route("/pub/{kid}", get(pubkey::pub_endpoint))
         .route(
             "/symmetric/encrypt/{kid}",
             post(message::internal_encrypt_endpoint),
@@ -712,8 +710,23 @@ pub fn router(state: HttpState) -> Router {
         .route("/message/decrypt", post(message::decrypt_endpoint))
         .route("/message", post(message::receive_endpoint))
         .route("/message/{sender_kid}", post(message::send_endpoint))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::audit_admission,
+        ));
+
+    Router::new()
+        .route("/healthz/startup", get(health::startup_endpoint))
+        .route("/healthz/live", get(health::live_endpoint))
+        .route("/healthz/ready", get(health::ready_endpoint))
+        .route("/keys", get(keys::list_endpoint))
+        .route("/pub/{kid}", get(pubkey::pub_endpoint))
+        .merge(audited)
         .layer(DefaultBodyLimit::max(INTERNAL_HTTP_MAX_SIZE))
-        .layer(axum::middleware::from_fn(middleware::request_context))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::request_context,
+        ))
         .with_state(state)
 }
 
@@ -722,7 +735,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn test_config_state(final_app_addr: &str) -> ConfigState {
+    pub(super) fn test_config_state(final_app_addr: &str) -> ConfigState {
         test_config_state_with_permissions(
             final_app_addr,
             crate::core::permissions::PermissionsState::default(),
@@ -806,6 +819,7 @@ mod tests {
             config_state: test_config_state("old.example:443"),
             started_at: String::from("1782058090"),
             metrics_handle: None,
+            audit_runtime: crate::core::audit_chain::test_runtime(),
         });
         write_signed(&valid);
         assert_eq!(

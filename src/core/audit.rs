@@ -12,6 +12,7 @@ pub struct RequestAudit {
     id: String,
     failure: Arc<Mutex<Option<String>>>,
     enqueued: Arc<AtomicBool>,
+    runtime: Option<Arc<crate::core::audit_chain::AuditRuntime>>,
 }
 
 impl RequestAudit {
@@ -20,6 +21,25 @@ impl RequestAudit {
             id,
             failure: Arc::new(Mutex::new(None)),
             enqueued: Arc::new(AtomicBool::new(false)),
+            runtime: None,
+        }
+    }
+
+    pub(crate) fn with_runtime(
+        id: String,
+        runtime: Arc<crate::core::audit_chain::AuditRuntime>,
+    ) -> Self {
+        Self {
+            runtime: Some(runtime),
+            ..Self::new(id)
+        }
+    }
+
+    pub(crate) async fn confirm(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.confirm(&self.failure).await;
+        } else {
+            crate::core::audit_chain::confirm(&self.failure).await;
         }
     }
 
@@ -171,7 +191,11 @@ fn audit_event(
     match context {
         Some(context) => {
             context.enqueued.store(true, Ordering::Release);
-            crate::core::audit_chain::record(event, &context.failure);
+            if let Some(runtime) = &context.runtime {
+                runtime.record(event, &context.failure, false);
+            } else {
+                crate::core::audit_chain::record(event, &context.failure);
+            }
         }
         None => crate::core::audit_chain::record_standalone(event, &Arc::new(Mutex::new(None))),
     }

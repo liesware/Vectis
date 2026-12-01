@@ -42,6 +42,9 @@ pub async fn live_endpoint() -> Json<LiveHealthOutput> {
 pub async fn ready_endpoint(
     State(state): State<HttpState>,
 ) -> Result<Json<ReadyHealthOutput>, (StatusCode, Json<ErrorResponse>)> {
+    if !state.audit_runtime.is_available() {
+        return Err(super::error::service_unavailable());
+    }
     if let Err(err) = state.storage().health_check().await {
         error!(error = %err, "readiness storage check failed");
         return Err(error_response(err.as_ref()));

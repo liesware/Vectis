@@ -503,8 +503,10 @@ is kept untouched.
 **fail closed** — a bad config at boot should refuse to start, not come up in a
 degraded state. Choose per project which failure is worse.
 
-**In Vectis**: `load_config_state` (lenient) vs `reload_config_state` (strict)
-in `core/config_file.rs`, both covered by unit tests.
+**In Vectis**: both startup and reload use `config_file::load_config_state`.
+Only an absent config selects empty defaults; an invalid existing config fails
+startup. Reload publishes a validated snapshot or retains the previous state
+on failure. These different coordinator outcomes are covered by tests.
 
 ### Rule 16 — Report the state actually applied *(refines Rule 15)*
 

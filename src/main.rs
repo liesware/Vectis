@@ -5,13 +5,18 @@ use vectis::error::{self, DynError};
 use vectis::{core, io};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RootCommandKind {
+enum LocalCommandKind {
     Serve,
     Init,
     Apikey,
     Audit,
     SlhDsa,
     Version,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootCommandKind {
+    Local(LocalCommandKind),
     Http,
 }
 
@@ -21,12 +26,12 @@ struct RootCommand {
 }
 
 const ROOT_COMMANDS: &[RootCommand] = &[
-    RootCommand::new("serve", RootCommandKind::Serve),
-    RootCommand::new("init", RootCommandKind::Init),
-    RootCommand::new("apikey", RootCommandKind::Apikey),
-    RootCommand::new("audit", RootCommandKind::Audit),
-    RootCommand::new("slh-dsa", RootCommandKind::SlhDsa),
-    RootCommand::new("version", RootCommandKind::Version),
+    RootCommand::new("serve", RootCommandKind::Local(LocalCommandKind::Serve)),
+    RootCommand::new("init", RootCommandKind::Local(LocalCommandKind::Init)),
+    RootCommand::new("apikey", RootCommandKind::Local(LocalCommandKind::Apikey)),
+    RootCommand::new("audit", RootCommandKind::Local(LocalCommandKind::Audit)),
+    RootCommand::new("slh-dsa", RootCommandKind::Local(LocalCommandKind::SlhDsa)),
+    RootCommand::new("version", RootCommandKind::Local(LocalCommandKind::Version)),
     RootCommand::new("health", RootCommandKind::Http),
     RootCommand::new("test", RootCommandKind::Http),
     RootCommand::new("keys", RootCommandKind::Http),
@@ -72,41 +77,81 @@ async fn main() {
     }
 }
 
-fn command_args(args: &[String]) -> &[String] {
-    args.get(1..).unwrap_or_default()
+enum PreparedInvocation {
+    Help,
+    CommandHelp(Vec<String>),
+    UnknownHelp(String),
+    Local {
+        command: LocalCommandKind,
+        args: Vec<String>,
+    },
+    Http(io::cli::http::PreparedCommand),
+}
+
+impl PreparedInvocation {
+    fn parse(args: Vec<String>) -> Result<Self, DynError> {
+        let mut args = args.into_iter().skip(1);
+        match args.next().as_deref() {
+            Some("help") => match args.next() {
+                None => Ok(Self::Help),
+                Some(command) if matches!(command.as_str(), "help" | "-h" | "--help") => {
+                    Ok(Self::Help)
+                }
+                Some(command) if find_root_command(&command).is_some() => Ok(Self::CommandHelp(
+                    std::iter::once(command).chain(args).collect(),
+                )),
+                Some(command) => Ok(Self::UnknownHelp(command)),
+            },
+            Some("-h" | "--help") | None => Ok(Self::Help),
+            Some(command) => {
+                let root = find_root_command(command)
+                    .ok_or_else(|| error::invalid_input(format!("unknown command: {command}")))?;
+                match root.kind {
+                    RootCommandKind::Local(command) => Ok(Self::Local {
+                        command,
+                        args: args.collect(),
+                    }),
+                    RootCommandKind::Http => Ok(Self::Http(io::cli::http::PreparedCommand::parse(
+                        command,
+                        args.collect(),
+                    )?)),
+                }
+            }
+        }
+    }
+
+    fn before_logging(&self, loader: &core::config_loader::ConfigLoader) -> Result<(), DynError> {
+        if let Self::Http(command) = self {
+            command.before_logging(loader)?;
+        }
+        Ok(())
+    }
+
+    async fn run(self, loader: &core::config_loader::ConfigLoader) -> Result<(), DynError> {
+        match self {
+            Self::Help => print_help(),
+            Self::CommandHelp(path) => {
+                io::cli::http::print_help_path(&path.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            Self::UnknownHelp(command) => {
+                eprintln!("unknown help command: {command}\n");
+                print_help();
+            }
+            Self::Local { command, args } => run_local_command(loader, command, args).await?,
+            Self::Http(command) => command.run(loader).await?,
+        }
+        Ok(())
+    }
 }
 
 async fn real_main(args: Vec<String>) -> Result<(), DynError> {
     let loader = core::config_loader::ConfigLoader::capture()?;
-    io::cli::key_drop::before_logging(&loader, command_args(&args))?;
+    let invocation = PreparedInvocation::parse(args)?;
+    invocation.before_logging(&loader)?;
     let _guard = core::logging::init_logging(&loader)?;
     core::tls::ensure_crypto_provider();
 
-    let mut args = args.into_iter();
-    let _program = args.next();
-
-    match args.next().as_deref() {
-        Some(command) if command != "help" && command != "-h" && command != "--help" => {
-            let Some(root_command) = find_root_command(command) else {
-                return Err(error::invalid_input(format!("unknown command: {command}")));
-            };
-            run_root_command(&loader, root_command, command, args.collect()).await?;
-        }
-        Some("help") => match args.next() {
-            Some(command) => {
-                let mut help_args = vec![command];
-                help_args.extend(args);
-                print_command_help(help_args);
-            }
-            None => print_help(),
-        },
-        Some("-h" | "--help") | None => print_help(),
-        Some(command) => {
-            return Err(error::invalid_input(format!("unknown command: {command}")));
-        }
-    }
-
-    Ok(())
+    invocation.run(&loader).await
 }
 
 fn detect_error_format(args: &[String]) -> CliErrorFormat {
@@ -143,20 +188,18 @@ fn find_root_command(name: &str) -> Option<&'static RootCommand> {
     ROOT_COMMANDS.iter().find(|command| command.name == name)
 }
 
-async fn run_root_command(
+async fn run_local_command(
     loader: &core::config_loader::ConfigLoader,
-    command: &RootCommand,
-    name: &str,
+    command: LocalCommandKind,
     args: Vec<String>,
 ) -> Result<(), DynError> {
-    match command.kind {
-        RootCommandKind::Serve => run_serve_command(loader, args).await,
-        RootCommandKind::Init => run_init(loader, args),
-        RootCommandKind::Apikey => io::cli::apikey::run(loader, args),
-        RootCommandKind::Audit => io::cli::audit::run(loader, args),
-        RootCommandKind::SlhDsa => io::cli::slh_dsa::run(loader, args),
-        RootCommandKind::Version => io::cli::version::run(args),
-        RootCommandKind::Http => io::cli::http::run(loader, name, args).await,
+    match command {
+        LocalCommandKind::Serve => run_serve_command(loader, args).await,
+        LocalCommandKind::Init => run_init(loader, args),
+        LocalCommandKind::Apikey => io::cli::apikey::run(loader, args),
+        LocalCommandKind::Audit => io::cli::audit::run(loader, args),
+        LocalCommandKind::SlhDsa => io::cli::slh_dsa::run(loader, args),
+        LocalCommandKind::Version => io::cli::version::run(args),
     }
 }
 
@@ -227,25 +270,6 @@ fn print_help() {
     io::cli::http::print_help_path(&[]);
 }
 
-fn print_command_help(args: Vec<String>) {
-    let Some(command) = args.first().map(String::as_str) else {
-        print_help();
-        return;
-    };
-
-    match command {
-        "-h" | "--help" | "help" => print_help(),
-        command if find_root_command(command).is_some() => {
-            let path: Vec<&str> = args.iter().map(String::as_str).collect();
-            io::cli::http::print_help_path(&path);
-        }
-        command => {
-            eprintln!("unknown help command: {command}\n");
-            print_help();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,15 +332,49 @@ mod tests {
     fn version_root_command_is_local() {
         let command =
             find_root_command("version").expect("version root command must be dispatched");
-        assert_eq!(command.kind, RootCommandKind::Version);
+        assert_eq!(
+            command.kind,
+            RootCommandKind::Local(LocalCommandKind::Version)
+        );
     }
 
     #[test]
-    fn command_args_tolerate_empty_argv() {
-        assert!(command_args(&[]).is_empty());
-        assert!(command_args(&[String::from("vectis")]).is_empty());
-        let args = [String::from("vectis"), String::from("keys")];
-        assert_eq!(command_args(&args), [String::from("keys")]);
+    fn prepared_root_keeps_local_arguments_and_help_paths() {
+        let arguments = ["vectis", "version", "--output", "json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(matches!(PreparedInvocation::parse(arguments).unwrap(),
+            PreparedInvocation::Local { command: LocalCommandKind::Version, args }
+            if args == ["--output", "json"]));
+        let arguments = ["vectis", "help", "keys", "drop"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(matches!(PreparedInvocation::parse(arguments).unwrap(),
+            PreparedInvocation::CommandHelp(path) if path == ["keys", "drop"]));
+        let arguments = ["vectis", "help", "missing"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(matches!(PreparedInvocation::parse(arguments).unwrap(),
+            PreparedInvocation::UnknownHelp(name) if name == "missing"));
+    }
+
+    #[test]
+    fn preparation_tolerates_empty_argv() {
+        assert!(matches!(
+            PreparedInvocation::parse(vec![]).unwrap(),
+            PreparedInvocation::Help
+        ));
+        assert!(matches!(
+            PreparedInvocation::parse(vec!["vectis".into()]).unwrap(),
+            PreparedInvocation::Help
+        ));
+        assert!(matches!(
+            PreparedInvocation::parse(vec!["vectis".into(), "keys".into()]).unwrap(),
+            PreparedInvocation::Http(_)
+        ));
     }
 
     #[tokio::test]

@@ -13,6 +13,16 @@ URL, userinfo or response-reader details; a required missing credential identifi
 `VECTIS_APIKEY` and its source. Intentional successful path output and offline
 purge confirmation destinations remain available. See [ENV](ENV.md#resolution-order).
 
+The HTTP client does not follow redirects, including within the same origin.
+Set `VECTIS_API_URL` to the final API destination; a `3xx` response is an error.
+
+All HTTP response bodies, including error responses, have an inclusive 2 MiB
+limit using `INTERNAL_HTTP_MAX_SIZE`. Oversized bodies previously accepted now
+fail without partial output, including chunked responses. The limit counts
+received body bytes before text decoding, not total heap or formatted output.
+The server may already have executed the operation; this error does not imply
+rollback and must not trigger blind retries.
+
 Vectis is an API-first service. Applications integrate with Vectis through its
 HTTP API. The CLI exists for local bootstrap and gives administrators a
 first-party way to configure, inspect, validate, and exercise a Vectis node
@@ -690,6 +700,13 @@ vectis config sign
 vectis config reload
 ```
 
+Use a single writer for each config/signature file pair, including CLI commands,
+manual edits, and automation. Review the config diff before signing, and do not
+edit while signing or publishing it. Atomic file replacement prevents partial
+writes; it does not merge concurrent edits or detect lost updates. Complete
+publication and reload of one revision before starting the next. See
+[operational administration](HA_DR.md#operational-administration).
+
 ## HTTP Client Commands
 
 These commands call a running Vectis server.
@@ -741,6 +758,11 @@ vectis keys reload
 
 `keys reload` is explicit. It reloads local key state from storage into the node.
 It is not a cluster-wide operation.
+
+Coordinate lifecycle changes and key reloads sequentially across operators and
+automation; do not overlap them on the affected nodes. Storage CAS does not
+guarantee monotonic cache publication. See
+[operational administration](HA_DR.md#operational-administration).
 
 Reload is resilient per key: valid keys remain available when another stored row
 cannot be decrypted or validated. The command still succeeds and prints the keys
@@ -808,6 +830,10 @@ vectis config reload
 ```
 
 Reload is per-node. It is not cluster-wide. If `config.json` has changes that are not covered by `config_sign.json`, the server keeps the previous signed config and returns a warning telling you to run `vectis config sign` first.
+
+Do not overlap config reloads on the same node or publish another revision while
+the current rollout is incomplete. Concurrent reloads have no newest-revision-wins
+guarantee; operators must coordinate publication, signing, and reloads.
 
 ### `vectis pub`
 
@@ -1239,6 +1265,15 @@ The server validates again. CLI validation is convenience, not a trust boundary.
 
 ## Failure Model
 
+Dispatcher commands resolve help and `--output` once before logging; offline
+`keys drop` also validates its KID and argument count at that stage. Recognized
+help takes priority over invalid output options, including for `keys drop`, and
+never enters purge execution or requires a terminal. Help-like option values
+and `--` retain their existing interpretation. Logging configuration is still
+validated before showing help. Prepared syntax errors and purge terminal/logging
+preconditions can fail before log files are created; bootstrap errors retain
+their existing human/JSON formatting. Local root commands keep their own parsers.
+
 Typical failures:
 
 - missing or invalid `VECTIS_APIKEY`;
@@ -1253,6 +1288,13 @@ Typical failures:
 
 HTTP errors are returned as sanitized public errors. Operational details belong
 in server logs and audit logs.
+
+A known audit writer failure causes audited HTTP commands to return `503` before
+execution. Investigate the server audit destination before restarting it.
+Requests already admitted may instead return `500` after producing effects;
+one-time tokens can be consumed without returning their plaintext. Do not assume
+rollback or retry blindly: the CLI does not recover lost results or make storage
+and audit writes atomic. See [HA/DR](HA_DR.md#audit-writer-unavailable).
 
 ## What The CLI Does Not Do
 

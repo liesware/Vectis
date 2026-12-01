@@ -8,6 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use tokio::sync::{mpsc, oneshot};
@@ -20,7 +21,7 @@ const INIT_KEYS_KID: &str = "init-keys";
 const DOMAIN: &[u8] = b"vectis:audit-chain:v1\0";
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-static RUNTIME: OnceLock<AuditRuntime> = OnceLock::new();
+static RUNTIME: OnceLock<Arc<AuditRuntime>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct AuditEvent {
@@ -116,9 +117,39 @@ pub struct AuditVerificationOutput {
     pub chains: Vec<AuditChainSummary>,
 }
 
-struct AuditRuntime {
+pub(crate) struct AuditRuntime {
     sender: mpsc::Sender<WriterCommand>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
+    available: Arc<AtomicBool>,
+}
+
+struct WriterAvailability(Arc<AtomicBool>);
+
+impl WriterAvailability {
+    fn fail(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for WriterAvailability {
+    fn drop(&mut self) {
+        self.fail();
+    }
+}
+
+#[cfg(test)]
+impl Default for WriterAvailability {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tests::TestAudit;
+
+#[cfg(test)]
+pub(crate) fn test_runtime() -> Arc<AuditRuntime> {
+    TestAudit::new().runtime
 }
 
 enum WriterCommand {
@@ -228,8 +259,15 @@ pub(crate) fn initialize_prepared_file(
 
 fn install_runtime(runtime: AuditRuntime) -> Result<(), DynError> {
     RUNTIME
-        .set(runtime)
+        .set(Arc::new(runtime))
         .map_err(|_| crate::error::internal("audit chain runtime was initialized concurrently"))
+}
+
+pub(crate) fn runtime_handle() -> Result<Arc<AuditRuntime>, DynError> {
+    RUNTIME
+        .get()
+        .cloned()
+        .ok_or_else(|| crate::error::internal("audit chain runtime is not initialized"))
 }
 
 pub(crate) fn open_audit_log(logging_config: &logging::LoggingConfig) -> Result<File, DynError> {
@@ -519,32 +557,43 @@ impl AuditRuntime {
             .map_err(|err| sink.failure("cannot fsync audit log", &err))?;
 
         let (sender, receiver) = mpsc::channel(config::AUDIT_CHAIN_CHANNEL_CAPACITY);
+        let available = Arc::new(AtomicBool::new(true));
+        let availability = WriterAvailability(Arc::clone(&available));
         let thread = thread::Builder::new()
             .name(String::from("vectis-audit-chain"))
-            .spawn(move || writer_loop(sink, state, signer, receiver))
+            .spawn(move || writer_loop(sink, state, signer, receiver, availability))
             .map_err(|err| crate::error::internal(format!("cannot start audit writer: {err}")))?;
 
         Ok(Self {
             sender,
             thread: Mutex::new(Some(thread)),
+            available,
         })
     }
 
-    fn record(&self, event: AuditEvent, failure: &Arc<Mutex<Option<String>>>, standalone: bool) {
-        if self
-            .sender
-            .try_send(WriterCommand::Record {
-                event: Box::new(event),
-                failure: Arc::clone(failure),
-                standalone,
-            })
-            .is_err()
-        {
+    pub(crate) fn is_available(&self) -> bool {
+        self.available.load(Ordering::Acquire) && !self.sender.is_closed()
+    }
+
+    pub(crate) fn record(
+        &self,
+        event: AuditEvent,
+        failure: &Arc<Mutex<Option<String>>>,
+        standalone: bool,
+    ) {
+        if let Err(err) = self.sender.try_send(WriterCommand::Record {
+            event: Box::new(event),
+            failure: Arc::clone(failure),
+            standalone,
+        }) {
+            if matches!(err, mpsc::error::TrySendError::Closed(_)) {
+                self.available.store(false, Ordering::Release);
+            }
             set_failure(failure, "audit writer is unavailable");
         }
     }
 
-    async fn confirm(&self, failure: &Arc<Mutex<Option<String>>>) {
+    pub(crate) async fn confirm(&self, failure: &Arc<Mutex<Option<String>>>) {
         let (reply, ack) = oneshot::channel();
         if self
             .sender
@@ -555,15 +604,17 @@ impl AuditRuntime {
             .await
             .is_err()
         {
+            self.available.store(false, Ordering::Release);
             set_failure(failure, "audit writer is unavailable");
             return;
         }
         if ack.await.is_err() {
+            self.available.store(false, Ordering::Release);
             set_failure(failure, "audit writer did not confirm persistence");
         }
     }
 
-    async fn shutdown(&self) -> Result<(), DynError> {
+    pub(crate) async fn shutdown(&self) -> Result<(), DynError> {
         let (reply, ack) = oneshot::channel();
         self.sender
             .send(WriterCommand::Shutdown { reply })
@@ -665,8 +716,32 @@ fn writer_loop(
     state: AuditChainState,
     signer: AuditCheckpointSigner,
     receiver: mpsc::Receiver<WriterCommand>,
+    availability: WriterAvailability,
 ) {
-    writer_loop_with_policy(sink, state, signer, receiver, CheckpointPolicy::default());
+    writer_loop_with_policy(
+        sink,
+        state,
+        signer,
+        receiver,
+        availability,
+        CheckpointPolicy::default(),
+    );
+}
+
+fn writer_failure(
+    availability: &WriterAvailability,
+    stage: &'static str,
+    error: &(dyn std::error::Error + 'static),
+) -> String {
+    availability.fail();
+    let reason = error.to_string();
+    let detail = crate::error::sanitize_untrusted_error_detail(&reason);
+    tracing::error!(
+        audit_stage = stage,
+        audit_error = %detail,
+        "audit writer became unavailable"
+    );
+    reason
 }
 
 fn writer_loop_with_policy(
@@ -674,6 +749,7 @@ fn writer_loop_with_policy(
     mut state: AuditChainState,
     mut signer: AuditCheckpointSigner,
     mut receiver: mpsc::Receiver<WriterCommand>,
+    availability: WriterAvailability,
     policy: CheckpointPolicy,
 ) {
     let mut poisoned: Option<String> = None;
@@ -701,7 +777,7 @@ fn writer_loop_with_policy(
                     if let Some(reason) = &poisoned {
                         set_failure(&failure, reason);
                     } else if let Err(err) = write_event(&mut sink, &mut state, *event) {
-                        let reason = err.to_string();
+                        let reason = writer_failure(&availability, "write", err.as_ref());
                         set_failure(&failure, &reason);
                         poisoned = Some(reason);
                     } else {
@@ -733,14 +809,17 @@ fn writer_loop_with_policy(
             commit_requested = true;
             match append_checkpoint(&mut sink, &mut state, &signer) {
                 Ok(()) => dirty = true,
-                Err(err) => poisoned = Some(err.to_string()),
+                Err(err) => {
+                    poisoned = Some(writer_failure(&availability, "checkpoint", err.as_ref()));
+                }
             }
         }
         if commit_requested && dirty && poisoned.is_none() {
             match sink.sync() {
                 Ok(()) => dirty = false,
                 Err(err) => {
-                    poisoned = Some(sink.failure("cannot fsync audit log", &err).to_string())
+                    let error = sink.failure("cannot fsync audit log", &err);
+                    poisoned = Some(writer_failure(&availability, "sync", error.as_ref()));
                 }
             }
         }
@@ -1619,10 +1698,12 @@ mod tests {
         fail_writes_after: usize,
         syncs: usize,
         fail_sync: bool,
+        panic_write: bool,
     }
 
     impl MemorySink {
         pub(super) fn write_record(&mut self, serialized: &[u8]) -> io::Result<()> {
+            assert!(!self.panic_write, "injected writer panic");
             let index = self.writes;
             self.writes += 1;
             if index >= self.fail_writes_after {
@@ -1645,6 +1726,266 @@ mod tests {
                 ));
             }
             Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturedFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for CapturedFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+
+    struct WriterFailureCapture(std::sync::mpsc::Sender<CapturedFields>);
+
+    impl tracing_subscriber::Layer<tracing_subscriber::Registry> for WriterFailureCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+        ) {
+            let mut fields = CapturedFields::default();
+            event.record(&mut fields);
+            if fields.0.get("message").map(String::as_str)
+                == Some("audit writer became unavailable")
+            {
+                assert_eq!(*event.metadata().level(), tracing::Level::ERROR);
+                self.0.send(fields).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn writer_reports_original_failure_without_barriers_once() {
+        use tracing_subscriber::prelude::*;
+
+        for stage in ["write", "checkpoint", "sync", "healthy"] {
+            let memory = Arc::new(Mutex::new(MemorySink {
+                fail_writes_after: usize::MAX,
+                ..MemorySink::default()
+            }));
+            let mut sink = AuditSink::Memory(Arc::clone(&memory));
+            let mut state = AuditChainState::new().unwrap();
+            write_event(&mut sink, &mut state, AuditEvent::chain_started()).unwrap();
+            {
+                let mut memory = memory.lock().unwrap();
+                memory.fail_writes_after = match stage {
+                    "write" => memory.writes,
+                    "checkpoint" => memory.writes + 1,
+                    _ => usize::MAX,
+                };
+                memory.fail_sync = stage == "sync";
+            }
+            let (sender, receiver) = mpsc::channel(8);
+            let available = Arc::new(AtomicBool::new(true));
+            let availability = WriterAvailability(Arc::clone(&available));
+            let (logs, captured) = std::sync::mpsc::channel();
+            let subscriber = tracing_subscriber::registry().with(WriterFailureCapture(logs));
+            let signer = test_signer();
+            let policy = CheckpointPolicy {
+                event_count: if stage == "checkpoint" { 1 } else { u64::MAX },
+            };
+            let writer = thread::spawn(move || {
+                tracing::subscriber::with_default(subscriber, || {
+                    writer_loop_with_policy(sink, state, signer, receiver, availability, policy);
+                });
+            });
+            let failure = Arc::new(Mutex::new(None));
+            sender
+                .try_send(WriterCommand::Record {
+                    event: Box::new(sample_event("test.standalone", "secret-event-canary")),
+                    failure: Arc::clone(&failure),
+                    standalone: true,
+                })
+                .unwrap();
+            if stage != "healthy" {
+                // No barrier or follow-up command may trigger the original diagnostic.
+                let fields = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(fields.0["audit_stage"], stage);
+                let detail = &fields.0["audit_error"];
+                assert!(detail.contains("BrokenPipe"));
+                assert!(!format!("{:?}", fields.0).contains("secret-event-canary"));
+                assert!(!detail.chars().any(char::is_control));
+                assert!(!available.load(Ordering::Acquire));
+                sender
+                    .try_send(WriterCommand::Record {
+                        event: Box::new(sample_event("test.after_failure", "secret-event-canary")),
+                        failure: Arc::new(Mutex::new(None)),
+                        standalone: true,
+                    })
+                    .unwrap();
+            }
+            let (reply, ack) = oneshot::channel();
+            sender.try_send(WriterCommand::Shutdown { reply }).unwrap();
+            assert_eq!(ack.blocking_recv().unwrap().is_err(), stage != "healthy");
+            writer.join().unwrap();
+            assert!(!available.load(Ordering::Acquire));
+            assert!(captured.try_iter().next().is_none());
+        }
+    }
+
+    pub(crate) struct TestAudit {
+        pub(crate) runtime: Arc<AuditRuntime>,
+        memory: Arc<Mutex<MemorySink>>,
+    }
+
+    impl TestAudit {
+        pub(crate) fn new() -> Self {
+            let memory = Arc::new(Mutex::new(MemorySink {
+                fail_writes_after: usize::MAX,
+                ..MemorySink::default()
+            }));
+            let runtime = Arc::new(
+                AuditRuntime::start_with_sink(
+                    AuditSink::Memory(Arc::clone(&memory)),
+                    test_signer(),
+                )
+                .unwrap(),
+            );
+            Self { runtime, memory }
+        }
+
+        pub(crate) fn fail_sync(&self) {
+            self.memory.lock().unwrap().fail_sync = true;
+        }
+
+        pub(crate) async fn poison(&self) {
+            self.fail_sync();
+            let failure = Arc::new(Mutex::new(None));
+            self.runtime
+                .record(sample_event("test.failed", "test"), &failure, false);
+            self.runtime.confirm(&failure).await;
+            assert!(failure.lock().unwrap().is_some());
+            assert!(!self.runtime.is_available());
+        }
+    }
+
+    #[tokio::test]
+    async fn availability_stays_failed_after_write_or_sync_failure() {
+        for write_failure in [true, false] {
+            let audit = TestAudit::new();
+            assert!(audit.runtime.is_available());
+            {
+                let mut memory = audit.memory.lock().unwrap();
+                if write_failure {
+                    memory.fail_writes_after = memory.writes;
+                } else {
+                    memory.fail_sync = true;
+                }
+            }
+            let failure = Arc::new(Mutex::new(None));
+            audit
+                .runtime
+                .record(sample_event("test.failed", "test"), &failure, false);
+            audit.runtime.confirm(&failure).await;
+            assert!(failure.lock().unwrap().is_some());
+            assert!(!audit.runtime.is_available());
+            {
+                let mut memory = audit.memory.lock().unwrap();
+                memory.fail_writes_after = usize::MAX;
+                memory.fail_sync = false;
+            }
+            let subsequent = Arc::new(Mutex::new(None));
+            audit
+                .runtime
+                .record(sample_event("test.retry", "test"), &subsequent, false);
+            audit.runtime.confirm(&subsequent).await;
+            assert!(subsequent.lock().unwrap().is_some());
+            assert!(!audit.runtime.is_available());
+            assert!(audit.runtime.shutdown().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn availability_covers_checkpoint_failure_and_normal_shutdown() {
+        for checkpoint_failure in [true, false] {
+            let audit = TestAudit::new();
+            let failure = Arc::new(Mutex::new(None));
+            audit
+                .runtime
+                .record(sample_event("test.success", "test"), &failure, false);
+            audit.runtime.confirm(&failure).await;
+            assert!(failure.lock().unwrap().is_none());
+            assert!(audit.runtime.is_available());
+            if checkpoint_failure {
+                let mut memory = audit.memory.lock().unwrap();
+                memory.fail_writes_after = memory.writes;
+            }
+            assert_eq!(audit.runtime.shutdown().await.is_err(), checkpoint_failure);
+            assert!(!audit.runtime.is_available());
+        }
+    }
+
+    #[tokio::test]
+    async fn availability_fails_when_writer_panics() {
+        let audit = TestAudit::new();
+        audit.memory.lock().unwrap().panic_write = true;
+        let failure = Arc::new(Mutex::new(None));
+        audit
+            .runtime
+            .record(sample_event("test.panic", "test"), &failure, false);
+        audit.runtime.confirm(&failure).await;
+        assert!(failure.lock().unwrap().is_some());
+        assert!(!audit.runtime.is_available());
+        let thread = audit.runtime.thread.lock().unwrap().take().unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || thread.join())
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn availability_distinguishes_full_queue_from_closed_channel() {
+        use tracing_subscriber::prelude::*;
+        let (logs, captured) = std::sync::mpsc::channel();
+        let subscriber = tracing_subscriber::registry().with(WriterFailureCapture(logs));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let runtime = AuditRuntime {
+            sender,
+            thread: Mutex::new(None),
+            available: Arc::new(AtomicBool::new(true)),
+        };
+        runtime.record(
+            sample_event("test.first", "test"),
+            &Arc::new(Mutex::new(None)),
+            false,
+        );
+        let rejected = Arc::new(Mutex::new(None));
+        runtime.record(sample_event("test.full", "test"), &rejected, false);
+        assert!(rejected.lock().unwrap().is_some());
+        assert!(runtime.is_available());
+        receiver.try_recv().unwrap();
+        let accepted = Arc::new(Mutex::new(None));
+        runtime.record(sample_event("test.reused", "test"), &accepted, false);
+        assert!(accepted.lock().unwrap().is_none());
+        assert!(runtime.is_available());
+        drop(receiver);
+        assert!(!runtime.is_available());
+        runtime.record(sample_event("test.closed", "test"), &accepted, false);
+        assert!(!runtime.available.load(Ordering::Acquire));
+        assert!(captured.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn runtime_is_not_returned_before_initial_persistence() {
+        for fail_write in [true, false] {
+            let memory = Arc::new(Mutex::new(MemorySink {
+                fail_writes_after: if fail_write { 0 } else { usize::MAX },
+                fail_sync: !fail_write,
+                ..MemorySink::default()
+            }));
+            assert!(
+                AuditRuntime::start_with_sink(AuditSink::Memory(memory), test_signer()).is_err()
+            );
         }
     }
 
@@ -1701,7 +2042,15 @@ mod tests {
         .expect("genesis write");
 
         let (sender, receiver) = mpsc::channel(16);
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
 
         assert!(
             send_record(
@@ -1777,7 +2126,15 @@ mod tests {
             acks.push(ack);
         }
         let sink = AuditSink::Memory(Arc::clone(&memory));
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
         drop(sender);
         for ack in acks {
             ack.blocking_recv().expect("barrier acked");
@@ -1806,7 +2163,15 @@ mod tests {
         let baseline_syncs = memory.lock().unwrap().syncs;
 
         let (sender, receiver) = mpsc::channel(16);
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
         let failure = Arc::new(Mutex::new(None));
         for (index, event) in [
             sample_event("auth.success", "authenticate"),
@@ -1872,7 +2237,15 @@ mod tests {
         let baseline_syncs = memory.lock().unwrap().syncs;
 
         let (sender, receiver) = mpsc::channel(4);
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
         sender
             .try_send(WriterCommand::Record {
                 event: Box::new(sample_event("config.reload.success", "config-reload")),
@@ -1934,7 +2307,15 @@ mod tests {
             .unwrap();
 
         let sink = AuditSink::Memory(Arc::clone(&memory));
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
         drop(sender);
 
         assert!(
@@ -1992,7 +2373,15 @@ mod tests {
         }
 
         let sink = AuditSink::Memory(Arc::clone(&memory));
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
         drop(sender);
         for ack in acks {
             ack.blocking_recv().expect("barrier acked");
@@ -2023,7 +2412,15 @@ mod tests {
 
         let (sender, receiver) = mpsc::channel(8);
         let sink = AuditSink::Memory(Arc::clone(&memory));
-        let handle = thread::spawn(move || writer_loop(sink, state, test_signer(), receiver));
+        let handle = thread::spawn(move || {
+            writer_loop(
+                sink,
+                state,
+                test_signer(),
+                receiver,
+                WriterAvailability::default(),
+            )
+        });
 
         assert!(
             send_record(
@@ -2070,6 +2467,7 @@ mod tests {
                     state,
                     signer,
                     receiver,
+                    WriterAvailability::default(),
                     CheckpointPolicy { event_count: 1 },
                 )
             }

@@ -14,31 +14,29 @@ use super::http::{self, OutputFormat};
 
 const CANCELLED: &str = "key purge cancelled; no records were deleted";
 
-fn kid_argument(args: &[String]) -> Result<&str, DynError> {
-    if args.len() != 1 {
-        return Err(error::invalid_input(
-            "keys drop requires exactly one KID; no automatic confirmation options are supported",
-        ));
-    }
-    keys::validate_key_id(&args[0])?;
-    Ok(&args[0])
+pub(super) struct PreparedDrop {
+    kid: String,
+    output: OutputFormat,
 }
 
-pub fn before_logging(loader: &ConfigLoader, args: &[String]) -> Result<(), DynError> {
-    if args.first().map(String::as_str) != Some("keys")
-        || !args[1..].iter().any(|arg| arg == "drop")
-    {
-        return Ok(());
+impl PreparedDrop {
+    pub(super) fn parse(args: &[String], output: OutputFormat) -> Result<Self, DynError> {
+        if args.len() != 1 {
+            return Err(error::invalid_input(
+                "keys drop requires exactly one KID; no automatic confirmation options are supported",
+            ));
+        }
+        keys::validate_key_id(&args[0])?;
+        Ok(Self {
+            kid: args[0].clone(),
+            output,
+        })
     }
-    let (_, rest) = http::parse_output_option(args[1..].to_vec())?;
-    if rest.first().map(String::as_str) != Some("drop")
-        || rest.iter().any(|s| matches!(s.as_str(), "--help" | "-h"))
-    {
-        return Ok(());
+
+    pub(super) fn before_logging(&self, loader: &ConfigLoader) -> Result<(), DynError> {
+        require_terminal(io::stdin().is_terminal(), io::stderr().is_terminal())?;
+        require_file_logging(logging::logging_config(loader)?.target)
     }
-    kid_argument(&rest[1..])?;
-    require_terminal(io::stdin().is_terminal(), io::stderr().is_terminal())?;
-    require_file_logging(logging::logging_config(loader)?.target)
 }
 
 fn require_file_logging(target: logging::LogTarget) -> Result<(), DynError> {
@@ -190,12 +188,8 @@ fn post_commit_error(
     ))
 }
 
-pub(super) async fn run(
-    loader: &ConfigLoader,
-    args: Vec<String>,
-    output: OutputFormat,
-) -> Result<(), DynError> {
-    let kid = kid_argument(&args)?;
+pub(super) async fn run(loader: &ConfigLoader, request: PreparedDrop) -> Result<(), DynError> {
+    let kid = request.kid.as_str();
     require_terminal(io::stdin().is_terminal(), io::stderr().is_terminal())?;
     let logging = logging::logging_config(loader)?;
     require_file_logging(logging.target)?;
@@ -265,7 +259,7 @@ pub(super) async fn run(
             kid,
             deleted: counts,
         },
-        output,
+        request.output,
     )
     .map_err(|_| post_commit_error(kid, counts, "could not publish the result"))
 }
@@ -283,6 +277,20 @@ fn audit_initialization_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_drop_owns_validated_kid_and_output() {
+        let mut args = vec!["a".repeat(64)];
+        let prepared = PreparedDrop::parse(&args, OutputFormat::Json).unwrap();
+        args[0] = "invalid".into();
+        assert_eq!(prepared.kid, "a".repeat(64));
+        assert!(matches!(prepared.output, OutputFormat::Json));
+        assert!(PreparedDrop::parse(&args, OutputFormat::Yaml).is_err());
+        assert!(PreparedDrop::parse(&[], OutputFormat::Yaml).is_err());
+        assert!(
+            PreparedDrop::parse(&["a".repeat(64), "--yes".into()], OutputFormat::Yaml).is_err()
+        );
+    }
 
     #[test]
     fn audit_initialization_failure_identifies_pre_delete_phase() {

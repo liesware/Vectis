@@ -253,6 +253,16 @@ the worker owns its execution permit until it finishes; cancelling the HTTP
 future must not release capacity for work that is still executing. Metric guards
 retain their handles so cancellation remains correct on a different thread.
 
+`spawn_blocking_crypto` depends on process-wide initialization: the HTTP server
+calls `init_crypto_limit` before accepting requests. If the limiter has not been
+initialized, the helper deliberately falls back to `spawn_blocking_unbounded`.
+This preserves CLI/test use without server initialization, but applies none of
+Vectis' crypto execution, queue-position or queue-wait limits. Tokio's own
+blocking-pool limits still apply; "unbounded" does not mean unlimited threads.
+Any new entrypoint requiring bounded crypto admission must initialize the limiter
+before dispatching work. Making this choice explicit in the helper's interface
+remains technical debt; the fallback is not an initialization error today.
+
 ## Key Flow
 
 Asymmetric DER loaders require a `KeyExpectation`. Exact expectations compare
@@ -416,6 +426,29 @@ sequenceDiagram
 
 Verify-before-decrypt is mandatory. A message must not be decrypted until the
 sender identity and signatures have been validated.
+
+The runtime HTTP client uses `INTERNAL_HTTP_MAX_SIZE` (2 MiB), also used for
+incoming requests, to bound each successful response received from a peer or
+final app. Status validation occurs first without reading non-success bodies.
+For successful responses, an excessive Content-Length is rejected immediately;
+incremental reads enforce the same inclusive limit without that header or with
+chunked transfers. Only a complete body within the bound is deserialized, with
+no partial result or automatic retry. The existing 30-second request timeout
+continues through body reading and is not reset for each chunk.
+
+This client disables all HTTP redirects, including same-origin redirects, for
+both peer and final-app deliveries. Configured routes must name the final
+destination; deployments relying on redirects must adjust those routes. A `3xx`
+is rejected by status validation without reading its body, forwarding the POST
+to `Location` or retrying. This does not undo effects at the original destination.
+
+This bounds accumulated body bytes, not total heap usage or emitted responses;
+The CLI separately bounds all received HTTP response bodies to the same inclusive
+2 MiB limit, before lossy UTF-8 decoding and output formatting; it emits no
+partial output on excess. This is not a limit on formatted output size.
+The destination may already have processed
+the request before its response is rejected. Delivery errors do not imply
+rollback and must not trigger blind retries.
 
 ### Symmetric Encryption
 
@@ -723,13 +756,50 @@ or sync fails, it stops appending permanently rather than risk reusing a sequenc
 against divergent file state. Shutdown drains commands already queued even after
 the shutdown command, then writes the final checkpoint and confirms persistence.
 
+Audit confirmation and shutdown have no dedicated deadline. Enqueuing a barrier,
+waiting for its acknowledgement, or joining the writer can remain pending if
+audit I/O stalls without returning an error. The HTTP graceful-shutdown period
+does not bound the subsequent audit shutdown or total process exit time. A
+timeout around an awaiting future would not cancel a native write or `fsync`,
+and would not roll back effects already committed by the handler.
+
 `audit_chain::verify_file` enforces strict record encoding by comparing canonical
 bytes; `deny_unknown_fields` cannot provide this protection on flattened Serde
 records. `validate_audit_jsonl_line_encoding` checks structural encoding only and
 must not be used as evidence of authentic hashes or signatures. HTTP middleware
 waits for audit confirmation only when the request emitted audit events: probes
-and metrics do not become writer-dependent. Operational logging always admits
-spans so request correlation survives restrictive log levels.
+and public key reads emit no audit events; authenticated `/metrics` does.
+Operational logging always admits spans so request correlation survives
+restrictive log levels.
+
+The HTTP state and request audit context share the initialized audit runtime.
+Readiness and audited-route admission consult its availability without disk I/O
+or a barrier. Write, checkpoint and sync failures make it unavailable until
+restart; writer exit, channel closure and panic also make it unavailable. A full
+queue fails the affected audit record without permanently poisoning availability.
+The writer emits an operational error when it first detects a write, checkpoint
+or sync failure, including the stage and a sanitized diagnostic, even when no
+request is waiting for confirmation. Readiness and admission do not log each
+subsequent rejection. Emitting this diagnostic does not guarantee its persistence
+if the operational logging destination also fails.
+Readiness and new audited requests return a generic `503`; admission runs before
+extractors and handlers, including for `/message` and `/metrics`. Public
+`GET /keys`, `GET /pub/{kid}`, startup and liveness are not gated. The outer
+request context still supplies request IDs and HTTP metrics to rejected requests.
+
+Availability detects known failures and writer termination, not stalled I/O.
+A live writer blocked without an error does not automatically make readiness
+fail; the availability flag is not a progress watchdog. External supervision
+must provide any required shutdown escalation policy. Forced termination can
+leave queued records unpersisted and the final checkpoint unconfirmed; it is not
+an orderly audit shutdown. See [HA/DR](HA_DR.md#stalled-audit-io).
+
+Admission is not a transaction with the writer or storage. Already-admitted
+requests continue, and post-handler confirmation still fails closed with `500`
+if their audit cannot be persisted. Storage changes or external effects may
+already have occurred, including consuming a one-time token without delivering
+the plaintext. There is no result recovery or storage/audit atomic commit; an
+error does not imply rollback and must not trigger blind retries.
 
 Every HTTP response includes `X-Request-Id`. The same ID is present in request
 and audit logs so a caller can report a failing request without exposing

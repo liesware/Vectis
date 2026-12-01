@@ -115,8 +115,8 @@ nodes do not immediately receive that change. They observe it after:
 If config changes, each node must receive the new signed files and run
 `POST /config/reload`, or restart with those files present.
 
-`/healthz/ready` must fail when storage is unavailable. A node without storage
-should not receive normal traffic.
+`/healthz/ready` must fail when storage is unavailable or the audit writer is
+unavailable. A node without either capability should not receive normal traffic.
 
 The Helm chart follows this model: PostgreSQL only, `Deployment`, logs to
 stdout by default, no embedded PostgreSQL, and no automatic schema management.
@@ -131,7 +131,66 @@ flowchart TB
     OP --> N2
 ```
 
+### Operational Administration
+
+Administrative concurrency is an operational constraint, not a guarantee
+enforced by a distributed lock or revision ordering:
+
+- Use one writer for each config/signature file pair, including manual edits,
+  CLI commands, and automation. Review the diff before signing; do not edit
+  during signing or publication. Atomic replacement does not prevent lost
+  updates between concurrent editors.
+- Keep edit, review, signing, publication, and reload in one coordinated rollout.
+  Do not overlap config reloads on the same node. Finish distributing and
+  reloading one revision on the intended nodes before publishing the next;
+  concurrent reloads do not guarantee that the newest revision remains loaded.
+- Coordinate lifecycle updates and key reloads sequentially across operators and
+  automation. Wait for the update to complete, then reload other affected nodes
+  and verify their lifecycle state before resuming dependent work. Do not overlap
+  reloads with lifecycle updates on those nodes.
+
+Storage CAS rejects stale lifecycle writes, but does not make cache publication
+monotonic. Post-update blocking is guaranteed only for local sequential
+operations without concurrent updates or reloads; this procedure does not cancel
+in-flight work or provide automatic cross-node propagation. See
+[the lifecycle implementation limits](Internal.md#key-flow).
+
 ## Disaster Recovery Model
+
+### Audit Writer Unavailable
+
+A persistent audit failure makes readiness return `503`. New audited requests
+are rejected with the same status before executing, even when sent directly to
+the node; this includes `/message` and authenticated `/metrics`. Public key reads
+and startup/liveness probes remain available. Inspect operational logs, restore
+the audit destination and preserve its evidence before restarting; the poisoned
+writer does not recover automatically. Queue saturation alone does not poison
+the writer permanently.
+
+An operation admitted before the failure can still commit and then return `500`
+when audit confirmation fails. In particular, a one-time token may be consumed
+without the client receiving its plaintext. Do not infer rollback or retry
+blindly. Check the operation's durable state where possible; no result-recovery
+facility or atomic storage/audit commit is provided.
+
+### Stalled Audit I/O
+
+If an audit write or `fsync` stalls without returning an error, requests waiting
+for persistence and audit shutdown can remain pending indefinitely. A live,
+blocked writer does not automatically fail readiness: audit availability detects
+known failures, not progress. The 30-second HTTP graceful-shutdown period does
+not include the subsequent audit shutdown or guarantee a total process exit time.
+
+Configure any required termination budget and escalation policy in the external
+supervisor, allowing for normal audit drain and checkpoint persistence. A forced
+termination can leave queued records unpersisted and the final checkpoint
+unconfirmed; it does not undo committed storage changes. Even forced termination
+may be delayed by uninterruptible operating-system I/O. Preserve available audit
+evidence and inspect checkpoint coverage after recovery; do not assume a clean
+shutdown or retry operations blindly. Vectis has no internal audit deadline, and
+abandoning an async wait would not cancel the underlying native I/O.
+
+### Recovery Order
 
 Recovery is not just restoring PostgreSQL. Recovery means restoring a coherent
 set of data and cryptographic state.

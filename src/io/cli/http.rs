@@ -97,17 +97,63 @@ impl ConfigCommand {
     }
 }
 
-pub async fn run(loader: &ConfigLoader, command: &str, args: Vec<String>) -> Result<(), DynError> {
-    if let Some(path) = help_request_path(command, &args) {
-        print_help_path(&path);
-        return Ok(());
+pub struct PreparedCommand {
+    action: PreparedAction,
+}
+
+enum PreparedAction {
+    Help(Vec<String>),
+    Execute {
+        command: &'static HttpCommand,
+        args: Vec<String>,
+        output: OutputFormat,
+    },
+    Drop(super::key_drop::PreparedDrop),
+}
+
+impl PreparedCommand {
+    pub fn parse(command: &str, args: Vec<String>) -> Result<Self, DynError> {
+        if let Some(path) = help_request_path(command, &args) {
+            return Ok(Self {
+                action: PreparedAction::Help(path.into_iter().map(str::to_owned).collect()),
+            });
+        }
+        let (output, args) = parse_output_option(args)?;
+        let command = find_http_command(command)
+            .ok_or_else(|| invalid_input(format!("unknown command: {command}")))?;
+        let action = if command.name == "keys" && args.first().is_some_and(|arg| arg == "drop") {
+            PreparedAction::Drop(super::key_drop::PreparedDrop::parse(&args[1..], output)?)
+        } else {
+            PreparedAction::Execute {
+                command,
+                args,
+                output,
+            }
+        };
+        Ok(Self { action })
     }
 
-    let (output, args) = parse_output_option(args)?;
+    pub fn before_logging(&self, loader: &ConfigLoader) -> Result<(), DynError> {
+        if let PreparedAction::Drop(drop) = &self.action {
+            drop.before_logging(loader)?;
+        }
+        Ok(())
+    }
 
-    let command = find_http_command(command)
-        .ok_or_else(|| invalid_input(format!("unknown command: {command}")))?;
-    (command.handler)(loader, args, output).await
+    pub async fn run(self, loader: &ConfigLoader) -> Result<(), DynError> {
+        match self.action {
+            PreparedAction::Help(path) => {
+                print_help_path(&path.iter().map(String::as_str).collect::<Vec<_>>());
+                Ok(())
+            }
+            PreparedAction::Execute {
+                command,
+                args,
+                output,
+            } => (command.handler)(loader, args, output).await,
+            PreparedAction::Drop(drop) => super::key_drop::run(loader, drop).await,
+        }
+    }
 }
 
 pub fn print_help(command: &str) {
@@ -298,9 +344,6 @@ async fn run_keys(
     output: OutputFormat,
 ) -> Result<(), DynError> {
     let (subcommand, rest) = split_subcommand(args, "keys command")?;
-    if subcommand == "drop" {
-        return super::key_drop::run(loader, rest, output).await;
-    }
     let client = CliHttpClient::from_config(loader)?;
 
     match subcommand.as_str() {
@@ -1245,6 +1288,7 @@ impl CliHttpClient {
             })?;
         crate::core::tls::ensure_crypto_provider();
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .tls_danger_accept_invalid_certs(tls_skip_verify)
             .build()
@@ -1286,19 +1330,44 @@ impl CliHttpClient {
             .await
             .map_err(|err| cli_transport_error(self.origins.origin("VECTIS_API_URL"), err))?;
         let status = response.status();
-        let payload = response.text().await.map_err(|err| {
-            self.origins.origin("VECTIS_API_URL").context(
-                "could not read Vectis response",
-                &err,
-                crate::error::ConfigErrorCategory::Internal,
-            )
-        })?;
+        let payload = self.read_response_text(response).await?;
 
         if !status.is_success() {
             return Err(invalid_input(format!("HTTP {status}: {payload}")));
         }
 
         print_response(&payload, output)
+    }
+
+    async fn read_response_text(
+        &self,
+        mut response: reqwest::Response,
+    ) -> Result<String, DynError> {
+        let limit = config::INTERNAL_HTTP_MAX_SIZE;
+        let too_large = || {
+            crate::error::internal(format!(
+                "{}: Vectis response exceeds maximum allowed size",
+                self.origins.origin("VECTIS_API_URL")
+            ))
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            self.origins
+                .origin("VECTIS_API_URL")
+                .internal_context("could not read Vectis response", &err)
+        })? {
+            if chunk.len() > limit - body.len() {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 }
 
@@ -1478,9 +1547,7 @@ fn validate_kid(field: &str, value: &str) -> Result<(), DynError> {
     validation::validate_hash_hex_field(field, value, config::INTERNAL_KEYS_HASH)
 }
 
-pub(super) fn parse_output_option(
-    args: Vec<String>,
-) -> Result<(OutputFormat, Vec<String>), DynError> {
+fn parse_output_option(args: Vec<String>) -> Result<(OutputFormat, Vec<String>), DynError> {
     let mut output = OutputFormat::Yaml;
     let mut rest = Vec::with_capacity(args.len());
     let mut index = 0;
@@ -1690,6 +1757,377 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::fs;
+
+    struct RecordedRequest {
+        method: Method,
+        path: String,
+        headers: axum::http::HeaderMap,
+        body: Vec<u8>,
+    }
+
+    struct TestHttpServer {
+        base_url: String,
+        requests: tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    impl TestHttpServer {
+        async fn start(status: axum::http::StatusCode, location: Option<String>) -> Self {
+            Self::start_response(status, location, axum::body::Body::from("{}"), None).await
+        }
+
+        async fn start_response(
+            status: axum::http::StatusCode,
+            location: Option<String>,
+            body: axum::body::Body,
+            advertised_length: Option<usize>,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+            let body = std::sync::Arc::new(std::sync::Mutex::new(Some(body)));
+            let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+                let sender = sender.clone();
+                let location = location.clone();
+                let response_body = body
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one request per fixture");
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = axum::body::to_bytes(body, 4096).await.unwrap();
+                    sender
+                        .send(RecordedRequest {
+                            method: parts.method,
+                            path: parts.uri.path().to_string(),
+                            headers: parts.headers,
+                            body: body.to_vec(),
+                        })
+                        .unwrap();
+                    let mut response = axum::http::Response::builder().status(status);
+                    if let Some(location) = location {
+                        response = response.header(axum::http::header::LOCATION, location);
+                    }
+                    if let Some(length) = advertised_length {
+                        response = response.header(axum::http::header::CONTENT_LENGTH, length);
+                    }
+                    response.body(response_body).unwrap()
+                }
+            });
+            let (shutdown, stopped) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await
+            });
+            Self {
+                base_url,
+                requests,
+                shutdown,
+                task,
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), self.task)
+                .await
+                .expect("test HTTP server must stop")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    fn test_http_client(base_url: &str) -> CliHttpClient {
+        test_http_client_with_timeout(base_url, "2")
+    }
+
+    fn test_http_client_with_timeout(base_url: &str, seconds: &str) -> CliHttpClient {
+        let loader = ConfigLoader::from_sources("", |name| match name {
+            "VECTIS_API_URL" => Some(base_url.into()),
+            "VECTIS_APIKEY" => Some("a".repeat(64).into()),
+            "VECTIS_TIMEOUT_SECONDS" => Some(seconds.into()),
+            _ => None,
+        })
+        .unwrap();
+        crate::core::tls::ensure_crypto_provider();
+        CliHttpClient::from_config(&loader).unwrap()
+    }
+
+    async fn check_http_response(
+        status: axum::http::StatusCode,
+        location: Option<String>,
+        method: Method,
+    ) {
+        let mut origin = TestHttpServer::start(status, location).await;
+        let client = test_http_client(&origin.base_url);
+        let body = (method == Method::POST)
+            .then(|| serde_json::json!({"plaintext": "synthetic-sensitive-body"}));
+        let result = client
+            .send(
+                method.clone(),
+                "/original",
+                true,
+                body.clone(),
+                OutputFormat::Json,
+            )
+            .await;
+        if status.is_success() {
+            result.unwrap();
+        } else {
+            let error = result.expect_err("redirect must remain an HTTP error");
+            assert!(error.to_string().starts_with(&format!("HTTP {status}:")));
+        }
+
+        let request = origin.requests.try_recv().unwrap();
+        assert_eq!(request.method, method);
+        assert_eq!(request.path, "/original");
+        assert_eq!(request.headers["X-API-Key"], "a".repeat(64));
+        if let Some(body) = body {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap(),
+                body
+            );
+        } else {
+            assert!(request.body.is_empty());
+        }
+        assert!(matches!(
+            origin.requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        drop(client);
+        origin.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cli_response_limit_is_inclusive_for_success_and_errors() {
+        let limit = config::INTERNAL_HTTP_MAX_SIZE;
+        for code in [200, 500] {
+            for chunked in [false, true] {
+                for length in [32, limit, limit + 1] {
+                    let bytes = vec![b'x'; length];
+                    let body = if chunked {
+                        let chunks: Vec<_> = bytes
+                            .chunks(4096)
+                            .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                            .collect();
+                        axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                    } else {
+                        axum::body::Body::from(bytes.clone())
+                    };
+                    let server = TestHttpServer::start_response(
+                        axum::http::StatusCode::from_u16(code).unwrap(),
+                        None,
+                        body,
+                        None,
+                    )
+                    .await;
+                    let client = test_http_client(&server.base_url);
+                    let response = client.client.get(&server.base_url).send().await.unwrap();
+                    assert_eq!(
+                        response.content_length(),
+                        if chunked { None } else { Some(length as u64) }
+                    );
+                    let result = client.read_response_text(response).await;
+                    if length <= limit {
+                        assert_eq!(result.unwrap().as_bytes(), bytes);
+                    } else {
+                        let error = result.unwrap_err();
+                        assert!(matches!(
+                            error.downcast_ref(),
+                            Some(crate::error::VectisError::Internal(_))
+                        ));
+                        assert_eq!(
+                            error.to_string(),
+                            "VECTIS_API_URL (process): Vectis response exceeds maximum allowed size"
+                        );
+                        assert!(error.source().is_none());
+                    }
+                    drop(client);
+                    server.stop().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_send_rejects_announced_excess_before_reading_or_printing() {
+        for code in [200, 500] {
+            for output in [OutputFormat::Json, OutputFormat::Yaml] {
+                let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+                    Result<Vec<u8>, std::io::Error>,
+                >());
+                let server = TestHttpServer::start_response(
+                    axum::http::StatusCode::from_u16(code).unwrap(),
+                    None,
+                    body,
+                    Some(config::INTERNAL_HTTP_MAX_SIZE + 1),
+                )
+                .await;
+                let client = test_http_client(&server.base_url);
+                let error = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    client.send(Method::GET, "/original", true, None, output),
+                )
+                .await
+                .expect("reject headers without waiting for pending body")
+                .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "VECTIS_API_URL (process): Vectis response exceeds maximum allowed size"
+                );
+                assert!(!error.to_string().contains(&server.base_url));
+                assert!(!error.to_string().contains(&"a".repeat(64)));
+                drop(client);
+                server.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_response_preserves_text_decoding_and_http_errors() {
+        for bytes in [
+            Vec::new(),
+            b"plain text".to_vec(),
+            b"{\"ok\":true}".to_vec(),
+            vec![0xff, b'a'],
+            vec![0xef, 0xbb, 0xbf, b'a'],
+        ] {
+            let server = TestHttpServer::start_response(
+                axum::http::StatusCode::OK,
+                None,
+                axum::body::Body::from(bytes.clone()),
+                None,
+            )
+            .await;
+            let client = test_http_client(&server.base_url);
+            let response = client.client.get(&server.base_url).send().await.unwrap();
+            assert_eq!(
+                client.read_response_text(response).await.unwrap(),
+                String::from_utf8_lossy(&bytes)
+            );
+            drop(client);
+            server.stop().await;
+        }
+        let server = TestHttpServer::start_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            None,
+            axum::body::Body::from("ordinary rejection"),
+            None,
+        )
+        .await;
+        let client = test_http_client(&server.base_url);
+        let error = client
+            .send(Method::GET, "/original", true, None, OutputFormat::Json)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(crate::error::VectisError::InvalidInput(_))
+        ));
+        assert_eq!(
+            error.to_string(),
+            "HTTP 400 Bad Request: ordinary rejection"
+        );
+        drop(client);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cli_response_preserves_timeout_and_transport_failure_diagnostics() {
+        use futures_util::StreamExt;
+        for fail_transport in [true, false] {
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let mut release = Some(release);
+            let stream =
+                futures_util::stream::once(async { Ok(b"partial-secret-canary".to_vec()) }).chain(
+                    futures_util::stream::once(async move {
+                        let _ = blocked.await;
+                        Err::<Vec<u8>, _>(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "transport-secret-canary",
+                        ))
+                    }),
+                );
+            let server = TestHttpServer::start_response(
+                axum::http::StatusCode::OK,
+                None,
+                axum::body::Body::from_stream(stream),
+                None,
+            )
+            .await;
+            let client = test_http_client_with_timeout(&server.base_url, "1");
+            let response = client.client.get(&server.base_url).send().await.unwrap();
+            if fail_transport {
+                release.take().unwrap().send(()).unwrap();
+            }
+            let error = client.read_response_text(response).await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(crate::error::VectisError::Internal(_))
+            ));
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("VECTIS_API_URL (process): could not read Vectis response")
+            );
+            assert!(!error.to_string().contains("secret-canary"));
+            assert!(!error.to_string().contains(&server.base_url));
+            drop(release);
+            drop(client);
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_http_client_rejects_redirects_without_forwarding_requests() {
+        let mut destination = TestHttpServer::start(axum::http::StatusCode::OK, None).await;
+        for code in [301, 302, 303, 307, 308] {
+            for location in [
+                format!("{}/redirected", destination.base_url),
+                "/redirected".to_string(),
+            ] {
+                for method in [Method::GET, Method::POST] {
+                    check_http_response(
+                        axum::http::StatusCode::from_u16(code).unwrap(),
+                        Some(location.clone()),
+                        method,
+                    )
+                    .await;
+                    assert!(matches!(
+                        destination.requests.try_recv(),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                    ));
+                }
+            }
+        }
+        destination.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cli_http_client_rejects_redirects_without_location() {
+        for code in [301, 302, 303, 307, 308] {
+            for method in [Method::GET, Method::POST] {
+                check_http_response(
+                    axum::http::StatusCode::from_u16(code).unwrap(),
+                    None,
+                    method,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_http_client_preserves_successful_authenticated_requests() {
+        for method in [Method::GET, Method::POST] {
+            check_http_response(axum::http::StatusCode::OK, None, method).await;
+        }
+    }
 
     fn dispatch_names() -> Vec<&'static str> {
         HTTP_COMMANDS.iter().map(|command| command.name).collect()
@@ -1918,6 +2356,104 @@ mod tests {
             .expect("write oversized JSON file");
         assert!(parse_json_source(strings(&["--file", path.to_str().unwrap()])).is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn prepared_help_skips_purge_preflight_even_with_invalid_output() {
+        let loader = ConfigLoader::from_sources("VECTIS_LOG_TARGET=stdout", |_| None).unwrap();
+        for subcommand in ["create", "drop"] {
+            let prepared = PreparedCommand::parse(
+                "keys",
+                strings(&[subcommand, "--output", "bogus", "--help"]),
+            )
+            .unwrap();
+            assert!(
+                matches!(&prepared.action, PreparedAction::Help(path) if path == &strings(&["keys", subcommand]))
+            );
+            prepared.before_logging(&loader).unwrap();
+        }
+    }
+
+    #[test]
+    fn prepared_execution_keeps_output_and_does_not_treat_values_as_drop() {
+        let prepared = PreparedCommand::parse(
+            "keys",
+            strings(&[
+                "create", "--output", "json", "--tag", "drop", "--output", "yaml",
+            ]),
+        )
+        .unwrap();
+        assert!(
+            matches!(prepared.action, PreparedAction::Execute { command, args, output: OutputFormat::Yaml }
+            if command.name == "keys" && args == strings(&["create", "--tag", "drop"]))
+        );
+        let prepared = PreparedCommand::parse(
+            "symmetric",
+            strings(&[
+                "encrypt",
+                &"a".repeat(64),
+                "--file",
+                "/nonexistent/preparation-must-not-read",
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(prepared.action, PreparedAction::Execute { .. }));
+    }
+
+    #[test]
+    fn prepared_drop_validates_only_real_purge_requests() {
+        let prepared = PreparedCommand::parse(
+            "keys",
+            strings(&["--output", "json", "drop", &"a".repeat(64)]),
+        )
+        .unwrap();
+        assert!(matches!(prepared.action, PreparedAction::Drop(_)));
+        for args in [
+            strings(&["drop"]),
+            strings(&["drop", "invalid"]),
+            strings(&["drop", &"a".repeat(64), "--yes"]),
+            strings(&["drop", &"a".repeat(64), "--", "--help"]),
+            strings(&["drop", &"a".repeat(64), "--output", "--help"]),
+        ] {
+            assert!(PreparedCommand::parse("keys", args).is_err());
+        }
+    }
+
+    #[test]
+    fn cli_common_output_options_preserve_existing_semantics() {
+        let (output, rest) = parse_output_option(strings(&[
+            "create", "--output", "json", "--tag", "drop", "--output", "yaml",
+        ]))
+        .unwrap();
+        assert!(matches!(output, OutputFormat::Yaml));
+        assert_eq!(rest, strings(&["create", "--tag", "drop"]));
+        let (output, rest) =
+            parse_output_option(strings(&["--", "--output", "json", "drop"])).unwrap();
+        assert!(matches!(output, OutputFormat::Json));
+        assert_eq!(rest, strings(&["--", "drop"]));
+        for args in [
+            strings(&["--output"]),
+            strings(&["--output", "bogus"]),
+            strings(&["--output", "--help"]),
+        ] {
+            assert!(parse_output_option(args).is_err());
+        }
+    }
+
+    #[test]
+    fn cli_common_help_precedes_output_validation_and_respects_values() {
+        for subcommand in ["create", "drop"] {
+            assert_eq!(
+                help_request_path(
+                    "keys",
+                    &strings(&[subcommand, "--output", "bogus", "--help"])
+                )
+                .unwrap(),
+                vec!["keys", subcommand],
+            );
+        }
+        assert!(help_request_path("keys", &strings(&["create", "--tag", "--help"])).is_none());
+        assert!(help_request_path("keys", &strings(&["drop", "--", "--help"])).is_none());
     }
 
     #[test]

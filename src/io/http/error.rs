@@ -21,6 +21,13 @@ impl ErrorResponse {
     }
 }
 
+pub(super) fn service_unavailable() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse::new("service unavailable".into())),
+    )
+}
+
 fn sanitize_error_message(message: &str) -> String {
     let sanitized: String = message
         .chars()

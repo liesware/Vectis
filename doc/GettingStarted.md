@@ -193,6 +193,43 @@ chmod 600 db/data.db
 SQLite is the single-node backend for this tutorial. Use PostgreSQL for shared
 multi-node storage; see [Clustering.md](Clustering.md) and [HA_DR.md](HA_DR.md).
 
+**PostgreSQL only:** Provision the tables in `public`, then configure a controlled
+search path and query/lock timeouts for the Vectis runtime role and database.
+Vectis validates `public` but uses unqualified operational table names, and does
+not set general PostgreSQL query/lock timeouts. As an authorized database
+administrator, replace `vectis_usr` and `vectis` with your actual role and
+database before running:
+
+```sql
+ALTER ROLE vectis_usr IN DATABASE vectis
+    SET search_path = pg_catalog, public;
+
+-- Examples only: adjust to workload and operational budgets.
+ALTER ROLE vectis_usr IN DATABASE vectis
+    SET statement_timeout = '25s';
+
+ALTER ROLE vectis_usr IN DATABASE vectis
+    SET lock_timeout = '5s';
+```
+
+These settings apply to new sessions, not existing pooled connections. Restart
+Vectis in a controlled manner to renew its pool; config reload alone does not
+renew it. Reconnect using the same role, database and connection options as
+Vectis, then verify the effective values:
+
+```sql
+SHOW search_path;
+SHOW statement_timeout;
+SHOW lock_timeout;
+```
+
+Connection options or session settings can override role defaults. The example
+timeouts are not Vectis defaults or an end-to-end request deadline. Keep the
+runtime role unable to create objects in `public`, and review unnecessary access
+to other schemas; review existing grants rather than applying a global
+`REVOKE ... FROM PUBLIC` blindly. None of this applies to SQLite. See the
+[PostgreSQL tutorial](tutorials/PostgreSQL.md) for provisioning and privileges.
+
 ## Create Local TLS
 
 Vectis only speaks HTTPS — there is no plaintext HTTP mode to accidentally

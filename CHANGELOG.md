@@ -8,6 +8,37 @@ manually for releases; the Git history remains the detailed engineering record.
 Future changes will be recorded here. v1.0.0 remains the first official release.
 
 ### Changed
+- The CLI now rejects HTTP response bodies above the existing inclusive 2 MiB
+  HTTP limit, including errors and chunked transfers, without partial output.
+  Previously accepted larger responses now fail; this does not undo server-side
+  effects or retry the operation.
+- Peer and final-app HTTP deliveries no longer follow redirects, even within
+  the same origin. Routes must point to the final destination; `3xx` responses
+  fail delivery without forwarding the body or undoing destination-side effects.
+- Audit writer failures now emit an immediate operational diagnostic identifying
+  the write, checkpoint or sync stage, including for standalone events without
+  waiting requests. Readiness and admission do not log each subsequent rejection.
+- Invalid peer and final-app JSON responses now report only parser position,
+  without retaining remote values or the original parser error in delivery
+  diagnostics, logs or audit reasons.
+- CLI dispatch now shares one prepared invocation with pre-logging checks.
+  Recognized help takes priority over invalid output options for `keys drop`,
+  matching other dispatcher commands. Purge arguments are validated once, and
+  prepared syntax errors fail before log creation; terminal, confirmation and
+  mandatory audit restrictions are unchanged.
+- The runtime HTTP client now rejects peer and final-app response bodies above
+  the existing inclusive 2 MiB HTTP limit before JSON deserialization, including
+  chunked responses. Previously accepted larger responses now fail delivery;
+  this does not undo destination-side effects or retry the request. Responses
+  emitted by Vectis are unchanged; CLI response reads are bounded separately.
+- Persistent audit writer failures now make readiness and new audited HTTP
+  operations return `503` before handler execution. Public key reads and
+  startup/liveness remain available. Already-admitted operations can still
+  produce effects before audit confirmation fails with `500`; this does not
+  imply rollback or provide recovery of consumed one-time token results.
+- The CLI HTTP client no longer follows redirects, preventing API keys and
+  request bodies from being forwarded to redirect destinations. Set
+  `VECTIS_API_URL` to the final API destination; `3xx` responses are errors.
 - Asymmetric key loading now checks the declared algorithm against the numeric
   OID of public/private DER, including ML-DSA/ML-KEM parameter sets and the fixed
   SLH-DSA variant. Previously accepted mismatched labels are rejected instead of

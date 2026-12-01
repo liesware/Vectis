@@ -1,4 +1,4 @@
-use axum::extract::{MatchedPath, Request};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -12,7 +12,22 @@ use crate::core::{crypto, metrics};
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 static REQUEST_NONCE: OnceLock<[u8; 8]> = OnceLock::new();
 
-pub async fn request_context(request: Request, next: Next) -> Response {
+pub async fn audit_admission(
+    State(state): State<super::HttpState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !state.audit_runtime.is_available() {
+        return super::error::service_unavailable().into_response();
+    }
+    next.run(request).await
+}
+
+pub async fn request_context(
+    State(state): State<super::HttpState>,
+    request: Request,
+    next: Next,
+) -> Response {
     let request_id = next_request_id();
     let method = request.method().clone();
     let path = request.uri().path().to_string();
@@ -30,12 +45,15 @@ pub async fn request_context(request: Request, next: Next) -> Response {
     );
 
     let start = std::time::Instant::now();
-    let audit = crate::core::audit::RequestAudit::new(request_id.clone());
+    let audit = crate::core::audit::RequestAudit::with_runtime(
+        request_id.clone(),
+        state.audit_runtime.clone(),
+    );
     let mut response =
         crate::core::audit::with_request_context(audit.clone(), next.run(request).instrument(span))
             .await;
     if audit.enqueued() {
-        crate::core::audit_chain::confirm(audit.failure_cell()).await;
+        audit.confirm().await;
         if audit.failure().is_some() {
             let error = crate::error::internal("audit log persistence failed");
             let (status, payload) = super::error::error_response(error.as_ref());

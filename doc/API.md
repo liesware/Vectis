@@ -73,6 +73,37 @@ Media Type`:
 A correct content type with an empty or invalid JSON body returns `400 Bad
 Request`.
 
+If the audit writer has a known persistent failure, audited operations return
+`503 Service Unavailable` with `{"error":"service unavailable"}` before body
+extraction, authentication, or handler execution. This includes `/message` and
+`/metrics`. Public `GET /keys`, `GET /pub/{kid}`, startup and liveness remain
+available; readiness returns `503`. Investigate the audit failure before
+restarting: availability does not recover automatically within the process.
+
+This admission check does not cancel operations already admitted. Audit
+confirmation follows handler execution, so an audit failure can produce a `500`
+after storage changes or external delivery. A one-time token may already be
+consumed without its plaintext being delivered. An error is not evidence of
+rollback; do not retry blindly. There is no automatic result recovery or atomic
+commit across storage and the audit destination.
+
+Responses received from peers and the final application are limited to
+2,097,152 bytes (2 MiB), inclusive, using the same `INTERNAL_HTTP_MAX_SIZE` as
+incoming requests. Larger successful responses, previously accepted, are now
+rejected during reading before JSON deserialization and follow the existing
+delivery-error handling. The destination may already have processed the request;
+rejection does not imply rollback and does not cause an automatic retry. This
+does not impose a global limit on responses emitted by Vectis. The CLI separately
+enforces the same inclusive 2 MiB limit on all received HTTP response bodies,
+including errors; see [CLI](CLI.md#purpose).
+
+Peer and final-application deliveries do not follow HTTP redirects, including
+same-origin redirects. Configure the final destination directly; deployments
+that previously relied on redirects must update their routes. Any `3xx` follows
+the existing delivery-error handling, without forwarding the body to `Location`
+or automatically retrying. The original destination may already have processed
+the request; rejecting its redirect does not imply rollback.
+
 ## Protocol Versioning
 
 Version identifiers belong to different formats; they are not interchangeable.
@@ -241,7 +272,10 @@ Response:
 
 ### GET /healthz/ready
 
-Readiness probe. Performs a lightweight storage check and reports current in-memory state counts. It does not reload keys or routes.
+Readiness probe. Checks audit writer availability, then performs a lightweight
+storage check and reports current in-memory state counts. A known audit failure
+returns `503` with `{"error":"service unavailable"}`. It does not reload keys
+or routes, enqueue an audit barrier, or perform a new audit disk check.
 
 Response:
 

@@ -45,6 +45,7 @@ pub async fn run(
     let auth_state = super::auth::HttpAuthState::from_config(&config)?;
     let logging = crate::core::logging::logging_config(loader)?;
     crate::core::audit_chain::initialize(&logging, &init_state)?;
+    let audit_runtime = crate::core::audit_chain::runtime_handle()?;
     let storage = StorageState::new(&config).await?;
     let internal_keys = Arc::new(Zeroizing::new(
         crate::ops::internal_keys::InternalDerivedKeysState::from_init_state(&init_state)?,
@@ -220,6 +221,7 @@ pub async fn run(
         config_state,
         started_at,
         metrics_handle,
+        audit_runtime,
     }));
     println!("--------------------------------------------------------------");
     println!("\nLicense: {}", project::LICENSE);
@@ -379,6 +381,7 @@ mod tests {
         JoinHandle<std::io::Result<()>>,
         SocketAddr,
     ) {
+        crate::core::tls::ensure_crypto_provider();
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("test server listener must bind");
         listener
