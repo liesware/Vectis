@@ -1098,6 +1098,19 @@ The slow group adds `fuzz_fpe_roundtrip`, `fuzz_tokenization_roundtrip`,
 
 ### Native property boundaries
 
+Arbitrary bytes may legitimately fail UTF-8/JSON parsing or lack enough input
+to construct a fixture. Constructed valid cases instead use the shared
+`require_success()` oracle: an unexpected error panics with a static operation
+context, without printing the error or input. Such a failure is a harness
+finding, not automatically a vulnerability. Deliberately invalid cases continue
+to require rejection. Error hygiene is a separate property, not a substitute
+for requiring success.
+
+Validity follows the contract of the function under test, not HTTP restrictions.
+For example, empty AEAD plaintext and JSON strings containing controls remain
+valid primitive inputs; appending NUL to a commitment payload must still allow
+commitment computation.
+
 - `fuzz_canonical_json` requires canonicalization idempotence only for float-free
   JSON. Serde's fallback through `f64` is not bit-stable for all numeric inputs;
   float-containing input still exercises canonicalization for panics.
@@ -1105,16 +1118,21 @@ The slow group adds `fuzz_fpe_roundtrip`, `fuzz_tokenization_roundtrip`,
   AAD, checks stable parse/validate/canonicalize round trips, and independently
   mutates AAD-bound metadata and encodings to require rejection.
 - `fuzz_fpe_roundtrip` initializes synthetic profiles/ciphers once per process
-  and maps input into the permitted alphabet and length domain. An encrypt
-  rejection is allowed; accepted encryption must decrypt to the original text.
+  and maps input into the permitted alphabet and length domain. Constructed valid
+  plaintext must encrypt and decrypt to the original text. Its separate probes
+  for insufficient effective domains must still be rejected.
 - `fuzz_tokenization_roundtrip` preserves plaintext and metadata using a fixed
   profile and matching hashid/AAD. Metadata uses integers, avoiding unrelated
   floating-point re-encoding differences.
 - `fuzz_commitment_verify` checks deterministic verification and binding to
-  plaintext. It requires enough input for the profile's complete opening.
+  plaintext. Initial and NUL-perturbed payloads must both produce commitments.
+  It requires enough input for the profile's complete opening.
 - `fuzz_internal_encryption_roundtrip` tests AEAD round trips with fixed key and
-  nonce while varying message and AAD. It does not test nonce generation or
-  uniqueness.
+  nonce while varying message and AAD. Initial AES-GCM encryption must succeed.
+  It does not test nonce generation or uniqueness.
+- `fuzz_routes_permissions` requires serialization of constructed JSON values to
+  succeed. Subsequent configuration validation may reject them, but its errors
+  must remain clean.
 - `fuzz_time_attestation_evaluate` checks overflow-safe evaluation, serialization
   and verdict consistency against local/NTS-corrected bracket overlap. Wire
   parsing and signature verification belong to the upstream time libraries.
@@ -1123,6 +1141,13 @@ Init and SLH-DSA wrapper validators stop before unseal, decryption, DER loading
 or key-algorithm authentication. The audit-line validator likewise proves shape,
 not record hashes or checkpoint authenticity. Their runtime loaders and Rust
 crypto tests cover those separate responsibilities.
+
+The positive oracle has independent tests for successful ownership transfer and
+sanitized panics on synthetic errors:
+
+```sh
+cargo +nightly test --locked --manifest-path fuzz/Cargo.toml --test positive_oracles
+```
 
 ### Configuration fuzzing
 

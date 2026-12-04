@@ -9,6 +9,10 @@ use vectis::core::fpe;
 #[path = "common.rs"]
 mod common;
 
+#[path = "input_common.rs"]
+mod input_common;
+use input_common::require_success;
+
 const FPE_CONFIG: &str = r#"{
   "version": "v1",
   "routes": [],
@@ -107,9 +111,10 @@ fuzz_target!(|data: &[u8]| {
         None => variable,
     };
 
-    let Ok(ciphertext) = profile.encrypt(&plaintext) else {
-        return;
-    };
+    let ciphertext = require_success(
+        profile.encrypt(&plaintext),
+        "FPE encryption of a constructed valid plaintext must succeed",
+    );
     let tag = profile
         .generate_tag(&ciphertext)
         .expect("tag generation must succeed");

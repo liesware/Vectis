@@ -8,7 +8,7 @@ mod common;
 use common::validate_fuzz_config_content;
 #[path = "input_common.rs"]
 mod input_common;
-use input_common::assert_public_error_is_clean;
+use input_common::{assert_public_error_is_clean, require_success};
 
 fn strip_public_keys(value: &mut Value) {
     match value {
@@ -28,9 +28,10 @@ fn strip_public_keys(value: &mut Value) {
 }
 
 fn validate_config_value(value: Value) {
-    let Ok(content) = serde_json::to_string(&value) else {
-        return;
-    };
+    let content = require_success(
+        serde_json::to_string(&value),
+        "serialization of a constructed JSON value must succeed",
+    );
     assert_public_error_is_clean(validate_fuzz_config_content(&content));
 }
 
