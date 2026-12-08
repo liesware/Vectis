@@ -4,6 +4,10 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
 use vectis::core::crypto;
 
+#[path = "input_common.rs"]
+mod input_common;
+use input_common::require_success;
+
 const ALGORITHM: &str = "AES-256/GCM";
 
 static SPEC: LazyLock<crypto::SymmetricCipherSpec> =
@@ -18,9 +22,10 @@ fuzz_target!(|data: &[u8]| {
     let (message_bytes, aad) = bounded.split_at(bounded.len() / 2);
     let message = String::from_utf8_lossy(message_bytes);
 
-    let Ok(ciphertext) = crypto::encrypt_symmetric(ALGORITHM, &message, &key, &nonce, aad) else {
-        return;
-    };
+    let ciphertext = require_success(
+        crypto::encrypt_symmetric(ALGORITHM, &message, &key, &nonce, aad),
+        "AES-GCM encryption of a constructed valid message must succeed",
+    );
     let recovered = crypto::decrypt_symmetric(ALGORITHM, &ciphertext, &key, &nonce, aad)
         .expect("decrypt of our own ciphertext must succeed");
 
@@ -32,10 +37,17 @@ fuzz_target!(|data: &[u8]| {
 
     let seed = [0x35; 32];
     let kid = "a".repeat(64);
-    let subject_key = vectis::ops::message::derive_subject_symmetric_key(&key, &seed, &kid, ALGORITHM).unwrap();
-    let ciphertext = crypto::encrypt_symmetric(ALGORITHM, &message, &subject_key, &nonce, aad).unwrap();
-    assert_eq!(crypto::decrypt_symmetric(ALGORITHM, &ciphertext, &subject_key, &nonce, aad).unwrap(), message.as_bytes());
+    let subject_key =
+        vectis::ops::message::derive_subject_symmetric_key(&key, &seed, &kid, ALGORITHM).unwrap();
+    let ciphertext =
+        crypto::encrypt_symmetric(ALGORITHM, &message, &subject_key, &nonce, aad).unwrap();
+    assert_eq!(
+        crypto::decrypt_symmetric(ALGORITHM, &ciphertext, &subject_key, &nonce, aad).unwrap(),
+        message.as_bytes()
+    );
     assert!(crypto::decrypt_symmetric(ALGORITHM, &ciphertext, &key, &nonce, aad).is_err());
-    let different = vectis::ops::message::derive_subject_symmetric_key(&key, &[0x36;32], &kid, ALGORITHM).unwrap();
+    let different =
+        vectis::ops::message::derive_subject_symmetric_key(&key, &[0x36; 32], &kid, ALGORITHM)
+            .unwrap();
     assert!(crypto::decrypt_symmetric(ALGORITHM, &ciphertext, &different, &nonce, aad).is_err());
 });

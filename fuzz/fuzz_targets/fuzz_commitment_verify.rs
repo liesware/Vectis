@@ -9,6 +9,10 @@ use vectis::core::config_file::ConfigState;
 #[path = "common.rs"]
 mod common;
 
+#[path = "input_common.rs"]
+mod input_common;
+use input_common::require_success;
+
 const CONFIG: &str = r#"{
   "version": "v1",
   "routes": [],
@@ -50,9 +54,10 @@ fuzz_target!(|data: &[u8]| {
     let plaintext =
         String::from_utf8_lossy(&tail[..tail.len().min(profile.max_plaintext_len())]).into_owned();
 
-    let Ok(commitment) = commitments::compute_commitment(&profile, &opening, &plaintext) else {
-        return;
-    };
+    let commitment = require_success(
+        commitments::compute_commitment(&profile, &opening, &plaintext),
+        "commitment of a constructed valid payload must succeed",
+    );
 
     let recomputed = commitments::compute_commitment(&profile, &opening, &plaintext)
         .expect("recomputing a valid commitment must succeed");
@@ -62,10 +67,12 @@ fuzz_target!(|data: &[u8]| {
     );
 
     let perturbed = format!("{plaintext}\u{0}");
-    if let Ok(other) = commitments::compute_commitment(&profile, &opening, &perturbed) {
-        assert_ne!(
-            commitment, other,
-            "commitment must bind: a different plaintext must change the tag"
-        );
-    }
+    let other = require_success(
+        commitments::compute_commitment(&profile, &opening, &perturbed),
+        "commitment of a NUL-perturbed valid payload must succeed",
+    );
+    assert_ne!(
+        commitment, other,
+        "commitment must bind: a different plaintext must change the tag"
+    );
 });
