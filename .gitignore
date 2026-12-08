@@ -26,6 +26,7 @@ tests/security/fuzz/fuzz-corpus/
 fuzz/artifacts/
 fuzz/corpus/
 fuzz/target/
+fuzz/coverage/
 proptest-regressions/
 tests/performance/local/site/
 tests/performance/local/results/

@@ -63,9 +63,34 @@ require_positive_integer() {
   fi
 }
 
-require_positive_integer "RUNS" "$RUNS"
-if [[ -n "$MAX_TOTAL_TIME" ]]; then
-  require_positive_integer "MAX_TOTAL_TIME" "$MAX_TOTAL_TIME"
+COVERAGE=0
+SELECTED_TARGET=""
+while (( $# > 0 )); do
+  case "$1" in
+    --coverage) COVERAGE=1; shift ;;
+    --target)
+      (( $# >= 2 )) && [[ -n "$2" ]] || fail "--target requires a target name"
+      [[ -z "$SELECTED_TARGET" ]] || fail "--target may only be specified once"
+      SELECTED_TARGET="$2"
+      shift 2
+      ;;
+    --help)
+      printf '%s\n' "Usage: $0 [--coverage [--target <name>]]" \
+        "Coverage replays seeds and accumulated corpus without modifying them."
+      exit 0
+      ;;
+    *) fail "unknown argument: $1" ;;
+  esac
+done
+
+if [[ "$COVERAGE" == "0" ]]; then
+  [[ -z "$SELECTED_TARGET" ]] || fail "--target requires --coverage"
+  require_positive_integer "RUNS" "$RUNS"
+  if [[ -n "$MAX_TOTAL_TIME" ]]; then
+    require_positive_integer "MAX_TOTAL_TIME" "$MAX_TOTAL_TIME"
+  fi
+elif [[ "$MINIMIZE" != "0" || "$SEEDS_ONLY" != "0" ]]; then
+  fail "--coverage cannot be combined with MINIMIZE or SEEDS_ONLY"
 fi
 require_positive_integer "PER_INPUT_TIMEOUT" "$PER_INPUT_TIMEOUT"
 
@@ -99,6 +124,15 @@ if (( known_targets != EXPECTED_TARGETS )); then
   fail "expected $EXPECTED_TARGETS fuzz targets but found $known_targets; update EXPECTED_TARGETS if this change is intentional"
 fi
 
+if [[ -n "$SELECTED_TARGET" ]]; then
+  found=0
+  for target in "${TARGETS[@]}"; do
+    [[ "$target" != "$SELECTED_TARGET" ]] || found=1
+  done
+  [[ "$found" == "1" ]] || fail "unknown or excluded target: $SELECTED_TARGET"
+  TARGETS=("$SELECTED_TARGET")
+fi
+
 [[ -n "$TOOLCHAIN" ]] || fail "TOOLCHAIN must not be empty"
 command -v rustup >/dev/null 2>&1 || fail "rustup is required"
 
@@ -116,6 +150,13 @@ FUZZ_TRIPLE="${FUZZ_TRIPLE:-$(rustc -vV 2>/dev/null | awk '/^host:/ { print $2 }
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR" || fail "could not enter repository directory: $REPO_DIR"
+
+if [[ "$COVERAGE" == "1" ]]; then
+  command -v python3 >/dev/null 2>&1 || fail "Python 3 is required for --coverage"
+  exec python3 "$REPO_DIR/fuzz/tools/coverage.py" \
+    --toolchain "$TOOLCHAIN" --triple "$FUZZ_TRIPLE" \
+    --timeout "$PER_INPUT_TIMEOUT" --keep-going "$KEEP_GOING" "${TARGETS[@]}"
+fi
 
 printf '%s\n' "Vectis cargo-fuzz testing"
 printf '%s\n\n' "##########################"

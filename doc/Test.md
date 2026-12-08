@@ -1054,8 +1054,8 @@ run`):
 MINIMIZE=1 ./tests_cargo-fuzz.sh
 ```
 
-Committed seed inputs live in `fuzz/seeds/<target>/` and are synchronized into
-the (git-ignored) `fuzz/corpus/<target>/` before each run to bootstrap coverage
+Outside coverage mode, committed seeds in `fuzz/seeds/<target>/` are synchronized
+into the (git-ignored) `fuzz/corpus/<target>/` before each run to bootstrap coverage
 from realistic examples. Existing corpus entries discovered by libFuzzer are
 preserved.
 
@@ -1066,6 +1066,62 @@ accidentally request an ASan-incompatible static libc target. `FUZZ_TRIPLE` rema
 an explicit override. `PER_INPUT_TIMEOUT` detects individual hanging inputs,
 independently of campaign duration; the shared dictionary supplies field names,
 enum values and algorithm names to reach validation beyond malformed JSON.
+
+### Corpus coverage
+
+Measure the existing corpus without exploring or modifying it:
+
+```sh
+rustup component add llvm-tools-preview --toolchain nightly
+./tests_cargo-fuzz.sh --coverage
+./tests_cargo-fuzz.sh --coverage --target fuzz_message_inputs
+INCLUDE_SLOW=0 ./tests_cargo-fuzz.sh --coverage
+```
+
+Coverage requires Python 3, a Git checkout with Git available, and the selected
+toolchain's `llvm-cov` and `llvm-profdata`. There is no fallback to system LLVM
+and no automatic installation.
+`TOOLCHAIN`, `FUZZ_TRIPLE`, `PER_INPUT_TIMEOUT` and `KEEP_GOING` retain their meanings.
+`RUNS`, `MAX_TOTAL_TIME` and the mutation dictionary do not apply. Coverage cannot
+be combined with `MINIMIZE=1` or `SEEDS_ONLY=1`; `--target` requires `--coverage`
+and must belong to the selection enabled by `INCLUDE_SLOW`.
+
+Each target replays a temporary, content-deduplicated snapshot of both committed
+seeds and accumulated corpus, using one worker. A missing source is allowed;
+missing inputs or unreadable files fail the target. Same-named files with different
+contents are retained. Empty files are valid inputs. Originals are never copied
+back, renamed or minimized. Coverage builds are isolated in `fuzz/target/coverage/`;
+the first measurement may require a lengthy additional compilation even after
+normal fuzzing has been built. Do not run two measurements on the same checkout
+simultaneously.
+
+Generated evidence is ignored by Git:
+
+- `fuzz/coverage/<target>/coverage.log`, `coverage.profdata` and `raw/` retain diagnostics and profiles.
+- `fuzz/coverage/<target>/report/` contains `report.txt`, `coverage.json` and `html/index.html`.
+- `fuzz/coverage/combined/report/html/index.html` is the combined browser report.
+- `fuzz/coverage/summary.json` records overall and per-target status, input counts,
+  function/line/region metrics, report locations, tool versions, commit and dirty state.
+
+Selected targets' old profiles/reports and the previous combined result are
+invalidated before measurement. Reports belonging to other targets are not merged.
+Only a fully successful selection produces the combined report, using merged
+profiles and all corresponding instrumented binaries, not averaged percentages.
+With `KEEP_GOING=1`, successful individual reports remain available after another
+target fails; the command still exits nonzero. Build, replay, processing and
+output-write failures are errors, not empty successful measurements.
+
+Reports include only production Rust files under `src/`, excluding harnesses,
+dependencies and native libraries. Their denominator is the instrumented code
+present in the selected binaries, not all project code. This is not formal branch
+coverage, a security guarantee or directly interchangeable with unit-test coverage.
+No coverage threshold or CI gate is imposed.
+
+Offline runner and report tests use simulated tools:
+
+```sh
+python3 -m unittest discover -s tests/support -p 'test_cargo_fuzz_runner.py' -v
+```
 
 The script runs 27 targets: 23 structural/fast and four bounded crypto targets.
 
@@ -1098,6 +1154,19 @@ The slow group adds `fuzz_fpe_roundtrip`, `fuzz_tokenization_roundtrip`,
 
 ### Native property boundaries
 
+Arbitrary bytes may legitimately fail UTF-8/JSON parsing or lack enough input
+to construct a fixture. Constructed valid cases instead use the shared
+`require_success()` oracle: an unexpected error panics with a static operation
+context, without printing the error or input. Such a failure is a harness
+finding, not automatically a vulnerability. Deliberately invalid cases continue
+to require rejection. Error hygiene is a separate property, not a substitute
+for requiring success.
+
+Validity follows the contract of the function under test, not HTTP restrictions.
+For example, empty AEAD plaintext and JSON strings containing controls remain
+valid primitive inputs; appending NUL to a commitment payload must still allow
+commitment computation.
+
 - `fuzz_canonical_json` requires canonicalization idempotence only for float-free
   JSON. Serde's fallback through `f64` is not bit-stable for all numeric inputs;
   float-containing input still exercises canonicalization for panics.
@@ -1105,16 +1174,21 @@ The slow group adds `fuzz_fpe_roundtrip`, `fuzz_tokenization_roundtrip`,
   AAD, checks stable parse/validate/canonicalize round trips, and independently
   mutates AAD-bound metadata and encodings to require rejection.
 - `fuzz_fpe_roundtrip` initializes synthetic profiles/ciphers once per process
-  and maps input into the permitted alphabet and length domain. An encrypt
-  rejection is allowed; accepted encryption must decrypt to the original text.
+  and maps input into the permitted alphabet and length domain. Constructed valid
+  plaintext must encrypt and decrypt to the original text. Its separate probes
+  for insufficient effective domains must still be rejected.
 - `fuzz_tokenization_roundtrip` preserves plaintext and metadata using a fixed
   profile and matching hashid/AAD. Metadata uses integers, avoiding unrelated
   floating-point re-encoding differences.
 - `fuzz_commitment_verify` checks deterministic verification and binding to
-  plaintext. It requires enough input for the profile's complete opening.
+  plaintext. Initial and NUL-perturbed payloads must both produce commitments.
+  It requires enough input for the profile's complete opening.
 - `fuzz_internal_encryption_roundtrip` tests AEAD round trips with fixed key and
-  nonce while varying message and AAD. It does not test nonce generation or
-  uniqueness.
+  nonce while varying message and AAD. Initial AES-GCM encryption must succeed.
+  It does not test nonce generation or uniqueness.
+- `fuzz_routes_permissions` requires serialization of constructed JSON values to
+  succeed. Subsequent configuration validation may reject them, but its errors
+  must remain clean.
 - `fuzz_time_attestation_evaluate` checks overflow-safe evaluation, serialization
   and verdict consistency against local/NTS-corrected bracket overlap. Wire
   parsing and signature verification belong to the upstream time libraries.
@@ -1123,6 +1197,13 @@ Init and SLH-DSA wrapper validators stop before unseal, decryption, DER loading
 or key-algorithm authentication. The audit-line validator likewise proves shape,
 not record hashes or checkpoint authenticity. Their runtime loaders and Rust
 crypto tests cover those separate responsibilities.
+
+The positive oracle has independent tests for successful ownership transfer and
+sanitized panics on synthetic errors:
+
+```sh
+cargo +nightly test --locked --manifest-path fuzz/Cargo.toml --test positive_oracles
+```
 
 ### Configuration fuzzing
 
