@@ -212,6 +212,216 @@ pub fn record_crypto_operation(operation: &str, result: &str) {
 mod tests {
     use super::*;
 
+    fn assert_sample(text: &str, name: &str, labels: &[(&str, &str)], value: f64) {
+        let prefix = format!("{name}{{");
+        assert!(
+            text.lines().any(|line| {
+                let Some((series, sample)) = line.rsplit_once(' ') else {
+                    return false;
+                };
+                if sample.parse::<f64>().ok() != Some(value) {
+                    return false;
+                }
+                if labels.is_empty() {
+                    series == name
+                } else {
+                    series.starts_with(&prefix)
+                        && series.matches("=\"").count() == labels.len()
+                        && labels
+                            .iter()
+                            .all(|(key, value)| series.contains(&format!("{key}=\"{value}\"")))
+                }
+            }),
+            "missing sample {name} {labels:?} = {value}:\n{text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prometheus_contract_preserves_samples_labels_types_and_buckets() {
+        let recorder = test_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        record_http_request("GET", "/keys", 200, 0.125);
+        record_http_request("GET", "/keys", 200, 0.375);
+        record_http_request("BREW", "/extension", 503, 0.5);
+        record_auth("allow");
+        record_permission("allow");
+        record_config_reload("success");
+        record_keys_reload("success");
+        record_key_load_failures("binding", 2);
+        record_key_load_failures("binding", 0);
+        record_message("send", "success");
+        record_crypto_operation("sign", "success");
+        record_crypto_rejection(CryptoRejection::Full);
+        record_crypto_rejection(CryptoRejection::Timeout);
+        set_unsealed_state(true);
+        set_config_last_reload_timestamp("success", 12345.0);
+        set_keys_load_skipped(3);
+        set_loaded_gauges(LoadedGaugeCounts {
+            keys: 2,
+            routes: 3,
+            remote_routes: 4,
+            permission_clients: 5,
+            fpe_profiles: 6,
+            tokenization_profiles: 7,
+            deterministic_tokenization_profiles: 8,
+            mac_profiles: 9,
+            masking_profiles: 10,
+            commitment_profiles: 11,
+            sharing_profiles: 12,
+        });
+        let waiting = CryptoQueueWait::new(tokio::time::Instant::now());
+        assert_sample(&handle.render(), "vectis_crypto_queue_pending", &[], 1.0);
+        tokio::time::advance(std::time::Duration::from_millis(125)).await;
+        waiting.completed();
+        drop(waiting);
+        let text = handle.render();
+        assert_sample(
+            &text,
+            "http_requests_total",
+            &[("method", "GET"), ("endpoint", "/keys"), ("status", "200")],
+            2.0,
+        );
+        assert_sample(
+            &text,
+            "http_requests_total",
+            &[
+                ("method", "other"),
+                ("endpoint", "/extension"),
+                ("status", "503"),
+            ],
+            1.0,
+        );
+        for (name, key, value) in [
+            ("auth_total", "outcome", "allow"),
+            ("vectis_permission_total", "result", "allow"),
+            ("vectis_config_reload_total", "result", "success"),
+            ("vectis_keys_reload_total", "result", "success"),
+            ("vectis_crypto_rejections_total", "reason", "full"),
+            ("vectis_crypto_rejections_total", "reason", "timeout"),
+        ] {
+            assert_sample(&text, name, &[(key, value)], 1.0);
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("# TYPE {name} counter"))
+            );
+        }
+        assert_sample(
+            &text,
+            "vectis_key_load_failures_total",
+            &[("reason", "binding")],
+            2.0,
+        );
+        assert_sample(
+            &text,
+            "vectis_message_total",
+            &[("operation", "send"), ("result", "success")],
+            1.0,
+        );
+        assert_sample(
+            &text,
+            "vectis_crypto_operation_total",
+            &[("operation", "sign"), ("result", "success")],
+            1.0,
+        );
+        assert_sample(
+            &text,
+            "vectis_config_last_reload_timestamp_seconds",
+            &[("result", "success")],
+            12345.0,
+        );
+        for (name, value) in [
+            ("vectis_unsealed", 1.0),
+            ("vectis_keys_loaded", 2.0),
+            ("vectis_routes_loaded", 3.0),
+            ("vectis_remote_routes_loaded", 4.0),
+            ("vectis_permission_clients", 5.0),
+            ("vectis_fpe_profiles_loaded", 6.0),
+            ("vectis_tokenization_profiles_loaded", 7.0),
+            ("vectis_deterministic_tokenization_profiles_loaded", 8.0),
+            ("vectis_mac_profiles_loaded", 9.0),
+            ("vectis_masking_profiles_loaded", 10.0),
+            ("vectis_commitment_profiles_loaded", 11.0),
+            ("vectis_sharing_profiles_loaded", 12.0),
+            ("vectis_keys_load_skipped", 3.0),
+            ("vectis_crypto_queue_pending", 0.0),
+        ] {
+            assert_sample(&text, name, &[], value);
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("# TYPE {name} gauge"))
+            );
+        }
+        let labels = [("method", "GET"), ("endpoint", "/keys")];
+        assert_sample(&text, "http_request_duration_seconds_count", &labels, 2.0);
+        assert_sample(&text, "http_request_duration_seconds_sum", &labels, 0.5);
+        for bound in [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0] {
+            let count = [0.125, 0.375]
+                .iter()
+                .filter(|&&value| value <= bound)
+                .count();
+            assert_sample(
+                &text,
+                "http_request_duration_seconds_bucket",
+                &[
+                    ("method", "GET"),
+                    ("endpoint", "/keys"),
+                    ("le", &bound.to_string()),
+                ],
+                count as f64,
+            );
+        }
+        assert_sample(
+            &text,
+            "http_request_duration_seconds_bucket",
+            &[("method", "GET"), ("endpoint", "/keys"), ("le", "+Inf")],
+            2.0,
+        );
+        assert_eq!(
+            text.lines()
+                .filter(
+                    |line| line.starts_with("http_request_duration_seconds_bucket{")
+                        && line.contains("method=\"GET\"")
+                        && line.contains("endpoint=\"/keys\"")
+                )
+                .count(),
+            11
+        );
+        assert_sample(&text, "vectis_crypto_queue_wait_seconds_count", &[], 1.0);
+        assert_sample(&text, "vectis_crypto_queue_wait_seconds_sum", &[], 0.125);
+        for bound in [
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+        ] {
+            assert_sample(
+                &text,
+                "vectis_crypto_queue_wait_seconds_bucket",
+                &[("le", &bound.to_string())],
+                if bound < 0.125 { 0.0 } else { 1.0 },
+            );
+        }
+        assert_sample(
+            &text,
+            "vectis_crypto_queue_wait_seconds_bucket",
+            &[("le", "+Inf")],
+            1.0,
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("vectis_crypto_queue_wait_seconds_bucket{"))
+                .count(),
+            14
+        );
+        for name in [
+            "http_request_duration_seconds",
+            "vectis_crypto_queue_wait_seconds",
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("# TYPE {name} histogram"))
+            );
+        }
+    }
+
     #[test]
     fn normalized_http_method_accepts_standard_methods() {
         for method in [

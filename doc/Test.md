@@ -361,6 +361,14 @@ cryptographic operations, and verifies the audit log. The CLI disables
 certificate verification only for this ephemeral self-signed test, so the
 scenario validates HTTPS transport and CLI/server integration, not CA trust.
 
+`cargo test --test tls_provider` checks AWS-LC initialization in an isolated
+process, TLS 1.3 hybrid/classical negotiation and TLS 1.2 interoperability. It
+uses OpenSSL to create a temporary certificate, checks trusted HTTPS without
+disabling verification, and rejects untrusted, expired and wrong-hostname
+certificates. Production runtime clients, the CLI and editor public-key fetch
+also reject the untrusted laboratory certificate. No certificate is installed
+in the system trust store and the temporary private key is removed afterward.
+
 `cargo test` covers unit and property tests for validation, canonical JSON,
 config loading, permissions, routes, remote routes, lifecycle policy, signing
 input parsing, hash-chained audit records, hybrid-signed checkpoints, and their verification, and related

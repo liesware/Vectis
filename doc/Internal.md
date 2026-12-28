@@ -40,6 +40,25 @@ accepts it. HTTP admission uses an atomic compare-and-exchange on the last
 attempt time, admitting at most one authorized request per configured interval
 across concurrent callers.
 
+The Roughtime adapter explicitly selects the Google protocol over UDP in
+`roughtime` 0.3.1, with its RustCrypto backend (`ed25519-dalek`, `sha2` and
+`getrandom`). It retains the configured server and public key, a 64-byte nonce
+and the existing Base64 evidence fields. It does not use the library's high-level
+client, DNSCrypt, retries, TCP fallback or multi-server measurement. This backend
+choice does not change Rustls's AWS-LC provider or Botan's operational cryptography.
+The library's static anti-rollback floor moves from July 1 to December 15, 2026
+00:00:00 UTC: older signed timestamps are rejected even if their signatures are
+valid. The optional build-time floor remains disabled. Historical verifier
+fixtures must respect this floor; synthetic observations used only to test
+policy evaluation do not pass through the verifier.
+`query_roughtime` enforces its own deadline of `INTERNAL_TIME_ATTEST_TIMEOUT_SEC`
+in addition to the endpoint deadline. While waiting for the reply it discards
+datagrams whose source is not one of the resolved server addresses, and datagrams
+from those addresses that fail Roughtime verification, because UDP source
+addresses can be forged. The first verified reply is accepted; otherwise the
+deadline ends the wait and the query reports the last verification failure, or
+an unavailable source when no datagram from the server arrived.
+
 Vectis uses three main code layers:
 
 - `core`: reusable primitives and infrastructure;
@@ -110,9 +129,18 @@ the same logical storage contract.
 Before constructing a rustls client or server configuration, call
 `core::tls::ensure_crypto_provider`. Transitive dependencies can enable both
 `ring` and `aws-lc-rs`, preventing rustls from selecting a provider automatically.
-The helper installs `ring` once per process; an already-installed provider is
-accepted. Library users and in-process tests need this initialization too, not
-only the CLI entrypoint.
+The helper installs `aws-lc-rs` once per process; an already-installed provider is
+accepted, but a warning is logged when it lacks `X25519MLKEM768`. Library users
+and in-process tests need this initialization too, not only the CLI entrypoint.
+`query_nts` calls the helper itself, because `rkik-nts` otherwise installs Ring
+as the global provider on first use.
+
+Rustls uses AWS-LC's default TLS key-exchange groups, preferring the hybrid
+`X25519MLKEM768` group while retaining classical alternatives for interoperability.
+This does not require peers to support post-quantum key exchange, guarantee its
+use on every connection, or imply FIPS compliance. Botan and operational-key
+algorithms, formats and storage are unchanged. Ring can remain a transitive
+dependency without being Vectis' selected global TLS provider.
 
 `vectis serve` starts the HTTP service. The high-level flow is:
 

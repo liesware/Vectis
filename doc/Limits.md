@@ -40,7 +40,7 @@ byte. KiB and MiB are binary multiples.
 | CLI | Config-editor public-key fetch timeout | `30` | seconds | Explicit | A separate fixed client timeout is used by the local editor | [`DEFAULT_TIMEOUT_SECONDS`](../src/io/cli/config_editor.rs#L15), [`fetch_public_keys`](../src/io/cli/config_editor.rs#L1638) |
 | Time | Complete time-attestation query | `5` | seconds | Explicit | One timeout encloses the concurrent NTS and Roughtime queries | [`INTERNAL_TIME_ATTEST_TIMEOUT_SEC`](../src/core/config.rs#L37), [`attest`](../src/io/http/time.rs#L73) |
 | Time | Time-attestation rate | At most `1` request per `1,000,000` microseconds | requests | Explicit | A process-local admission slot returns `429` inside the interval | [`INTERNAL_TIME_ATTEST_MIN_INTERVAL_US`](../src/core/config.rs#L38), [`admit`](../src/io/http/time.rs#L15) |
-| Time | Roughtime response buffer | `4,096` (4 KiB) | bytes | Explicit | UDP receive buffer is allocated at this size | [`INTERNAL_TIME_ATTEST_MAX_ROUGHTIME_RESPONSE_BYTES`](../src/core/config.rs#L39), [`query_roughtime`](../src/core/time_attestation.rs#L334) |
+| Time | Roughtime response buffer | `4,096` (4 KiB) | bytes | Explicit | UDP receive buffer is allocated at this size | [`INTERNAL_TIME_ATTEST_MAX_ROUGHTIME_RESPONSE_BYTES`](../src/core/config.rs#L39), [`exchange_roughtime`](../src/core/time_attestation.rs#L391) |
 | Time | Clock skew, round trip, and Roughtime radius policy | `1..=60,000`; defaults are `1,000`, `2,000`, and `2,000` respectively | milliseconds | Explicit | Signed time configuration selects each threshold inside a directly validated range | [`DEFAULT_MAX_CLOCK_SKEW_MS`, `DEFAULT_MAX_ROUND_TRIP_MS`, `DEFAULT_MAX_ROUGHTIME_RADIUS_MS`](../src/core/time_attestation.rs#L13), [`validate_effective_config`](../src/core/time_attestation.rs#L109) |
 
 ## Configuration And Files
@@ -229,7 +229,7 @@ not supply.
 | SLH-DSA signatures | Compact sections | Exactly `3` non-empty base64url sections | sections | Explicit | Header, payload, and SLH-DSA signature are parsed separately | [`split_compact_signature`](../src/ops/slh_dsa.rs#L503) |
 | Commitments | Opening | Profile-selected `32..=64`, URL-safe base64 encoded | decoded bytes | Profile-controlled | Decoded opening must match the signed profile exactly | [`validate_commitment_opening_len`](../src/core/commitments.rs#L276), [`validate_opening`](../src/core/commitments.rs#L323) |
 | Secret sharing | Set ID | Exactly `16`, URL-safe base64 encoded | decoded bytes | Explicit | Every share envelope validates the decoded set ID | [`SHARING_SET_ID_BYTES`](../src/core/sharing.rs#L17), [`validate_set_id`](../src/core/sharing.rs#L527) |
-| Time attestation | Roughtime public key | Exactly `32`, standard-base64 encoded | decoded bytes | Explicit | Signed time configuration is decoded and checked before use | [`validate_effective_config`](../src/core/time_attestation.rs#L103) |
+| Time attestation | Roughtime public key | Exactly `32`, standard-base64 encoded | decoded bytes | Explicit | Signed time configuration is decoded and checked before use | [`validate_effective_config`](../src/core/time_attestation.rs#L109) |
 | HTTP | Request ID | Exactly `16` encoded as `32` hex characters | bytes / hex characters | Explicit | Middleware generates a fresh value | [`next_request_id`](../src/io/http/middleware.rs#L79) |
 
 ## Current Unbounded Surfaces

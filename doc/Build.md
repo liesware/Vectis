@@ -39,6 +39,11 @@ Vectis enables the `vendored` feature of the Rust Botan binding. Botan is built
 from source as part of the Cargo build, so a C/C++ build environment is
 required.
 
+TLS uses Rustls with the `aws-lc-rs` provider, whose native build also requires
+a supported C toolchain and may use CMake. The packages below cover these
+requirements for the supported release platforms. This provider selection does
+not replace vendored Botan or change Vectis' operational-key cryptography.
+
 On Debian 13 or a compatible Debian/Ubuntu system:
 
 ```sh

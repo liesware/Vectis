@@ -8,6 +8,25 @@ manually for releases; the Git history remains the detailed engineering record.
 Future changes will be recorded here. v1.0.0 remains the first official release.
 
 ### Changed
+- Updated Roughtime to 0.3.1 with an explicit RustCrypto backend, retaining the
+  Google UDP protocol, Cloudflare defaults and `/time/attest` response format.
+  The library's static anti-rollback floor now rejects timestamps before
+  December 15, 2026 UTC, instead of July 1, 2026. TLS and Botan are unchanged.
+- Updated metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 together;
+  metric names, labels, types, buckets and the authenticated `/metrics` contract
+  are unchanged.
+- Updated rpassword to 8.0.0; hidden unseal input, trimming, protected values and
+  unseal source precedence are unchanged.
+- Rustls now selects the AWS-LC provider instead of Ring, removing the deprecated
+  provider call. Its default TLS groups prefer hybrid X25519/ML-KEM key exchange
+  while retaining classical interoperability; post-quantum negotiation is not
+  required or guaranteed. Botan and operational-key formats are unchanged.
+- `query_nts` installs the AWS-LC provider before `rkik-nts` can install Ring, and
+  a warning is logged when an already-installed provider lacks `X25519MLKEM768`.
+- Roughtime queries keep waiting past datagrams from other sources and past
+  replies that fail verification, accepting the first verified reply within their
+  own five-second deadline; at the deadline they report the last verification
+  failure.
 - The CLI now rejects HTTP response bodies above the existing inclusive 2 MiB
   HTTP limit, including errors and chunked transfers, without partial output.
   Previously accepted larger responses now fail; this does not undo server-side

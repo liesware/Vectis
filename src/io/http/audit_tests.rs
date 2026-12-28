@@ -196,6 +196,77 @@ async fn assert_unavailable(response: reqwest::Response) {
 }
 
 #[tokio::test]
+async fn metrics_contract_preserves_authorization_disabled_state_and_samples() {
+    let recorder = crate::core::metrics::test_recorder();
+    let handle = recorder.handle();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    for enabled in [true, false] {
+        let mut fixture = Fixture::new().await;
+        Arc::get_mut(&mut fixture.state.config)
+            .unwrap()
+            .metrics_enabled = enabled;
+        if enabled {
+            fixture.state.metrics_handle = Some(Arc::new(handle.clone()));
+        }
+        let hash = fixture
+            .state
+            .internal_keys
+            .api_key_hash(&"c".repeat(64))
+            .unwrap();
+        let permissions = crate::core::permissions::validate_permission_clients(
+            serde_json::from_value(json!([{
+                "client": "without-metrics", "apikey_hash": hash, "status": "active",
+                "permissions": [{"kid": "b".repeat(64), "actions": ["sign"]}],
+            }]))
+            .unwrap(),
+            |_| true,
+        )
+        .unwrap();
+        let mut config = super::tests::test_config_state("127.0.0.1:1");
+        config.permissions = permissions;
+        *fixture.state.config_state.write().await = Arc::new(Zeroizing::new(config));
+        let server = Server::new(router(fixture.state.clone())).await;
+        let path = format!("{}/metrics", server.url);
+        assert_eq!(
+            server.client.get(&path).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            server
+                .client
+                .get(&path)
+                .header("X-API-Key", "c".repeat(64))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = server
+            .request(Method::GET, "/metrics")
+            .send()
+            .await
+            .unwrap();
+        if enabled {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/plain; version=0.0.4"
+            );
+            let text = response.text().await.unwrap();
+            assert!(text.lines().any(|line| line.starts_with("auth_total{")
+                && line.contains("outcome=\"allow\"")
+                && !line.starts_with('#')));
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+        server.stop().await;
+        fixture.audit.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn failed_audit_blocks_audited_routes_and_keeps_public_reads() {
     let recorder = crate::core::metrics::test_recorder();
     let handle = recorder.handle();

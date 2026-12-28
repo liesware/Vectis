@@ -2,39 +2,39 @@
 name = "vectis"
 version = "0.8.6"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/liesware/Vectis"
 
 [dependencies]
 addr = "0.15.6"
-aes = { version = "0.9", features = ["zeroize"] }
-axum = "0.8.8"
-axum-server = { version = "0.9.0", features = ["tls-rustls"] }
+aes = { version = "0.9.4", features = ["zeroize"] }
+axum = "0.8.9"
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 base64 = "0.23.1"
-botan = { version = "0.14.0", features = ["vendored"] }
+botan = { version = "0.14.1", features = ["vendored"] }
 hex = "0.4.3"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-libc = "0.2"
-rpassword = "7.5.4"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+libc = "0.2.192"
+rpassword = "8.0.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
-rkik-nts = "1.2"
-roughtime = { version = "0.2.1", default-features = false }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
-yaml_serde = "0.10.4"
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "postgres"] }
-thiserror = "2"
-tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tracing = "0.1.41"
-tracing-appender = "0.2.3"
-tracing-subscriber = { version = "0.3.20", features = ["env-filter", "json"] }
+rkik-nts = "1.4.0"
+roughtime = { version = "0.3.1", default-features = false, features = ["rustcrypto"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+yaml_serde = "0.10.7"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "postgres"] }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 vectis_fpe = { package = "fpe", git = "https://github.com/liesware/fpe", tag = "v0.2.0" }
-zeroize = { version = "1.9.0", features = ["derive"] }
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+zeroize = { version = "1.9.2", features = ["derive"] }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 
 [dev-dependencies]
-proptest = "1.6"
-tokio = { version = "1.54.0", features = ["test-util"] }
+proptest = "1.12.0"
+tokio = { version = "1.55.1", features = ["test-util"] }

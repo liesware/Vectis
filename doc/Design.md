@@ -592,9 +592,13 @@ security surface.
 **Rust note**: commit `Cargo.lock`; `cargo audit`/`cargo deny` in CI; pin the
 crypto backend and prefer well-maintained crates.
 
-**In Vectis**: the Botan cryptographic backend is vendored and version-pinned
-(`botan = { version = "0.13.0", features = ["vendored"] }`); the build is
-reproducible from a committed `Cargo.lock`.
+**In Vectis**: the Botan cryptographic backend is built from its vendored
+sources (the `vendored` feature in [`Cargo.toml`](../Cargo.toml)). Exact
+versions are pinned by the committed [`Cargo.lock`](../Cargo.lock) and
+[`fuzz/Cargo.lock`](../fuzz/Cargo.lock), and builds and CI use `--locked`. Manifest
+requirements declare the minimum tested versions and are raised to match the
+lockfiles on every dependency update. `cargo audit` checks both lockfiles in the
+SCA pipeline ([`doc/Pipelines.md`](Pipelines.md)).
 
 ## 4. Centralized, Typed Errors
 

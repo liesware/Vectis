@@ -282,6 +282,7 @@ pub fn local_unix_us() -> Result<u64, DynError> {
 pub async fn query_nts(
     config: &EffectiveTimeAttestationConfig,
 ) -> Result<NtsObservation, DynError> {
+    crate::core::tls::ensure_crypto_provider();
     let client_config = rkik_nts::NtsClientConfig::new(config.nts_server())
         .with_timeout(Duration::from_secs(
             config::INTERNAL_TIME_ATTEST_TIMEOUT_SEC,
@@ -331,14 +332,35 @@ fn nts_source_error(stage: &str, server: &str, err: impl std::fmt::Display) -> D
 pub async fn query_roughtime(
     config: &EffectiveTimeAttestationConfig,
 ) -> Result<RoughtimeObservation, DynError> {
+    exchange_roughtime(
+        config,
+        tokio::time::Instant::now() + Duration::from_secs(config::INTERNAL_TIME_ATTEST_TIMEOUT_SEC),
+    )
+    .await
+}
+
+struct RoughtimeRequest {
+    socket: tokio::net::UdpSocket,
+    addresses: Vec<std::net::SocketAddr>,
+    request: roughtime::Request,
+    public_key: [u8; 32],
+}
+
+fn roughtime_unavailable() -> DynError {
+    crate::error::internal("Roughtime source unavailable")
+}
+
+async fn send_roughtime_request(
+    config: &EffectiveTimeAttestationConfig,
+) -> Result<RoughtimeRequest, DynError> {
     let addresses: Vec<_> = tokio::net::lookup_host(config.roughtime_server())
         .await
         .map(|items| items.collect())
-        .map_err(|_| crate::error::internal("Roughtime source unavailable"))?;
+        .map_err(|_| roughtime_unavailable())?;
     let address = addresses
         .first()
         .copied()
-        .ok_or_else(|| crate::error::internal("Roughtime source unavailable"))?;
+        .ok_or_else(roughtime_unavailable)?;
     let bind = if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -346,32 +368,60 @@ pub async fn query_roughtime(
     };
     let socket = tokio::net::UdpSocket::bind(bind)
         .await
-        .map_err(|_| crate::error::internal("Roughtime source unavailable"))?;
-    let nonce = roughtime::Nonce::random()
-        .map_err(|_| crate::error::internal("Roughtime nonce generation failed"))?;
-    let request = roughtime::build_request(&nonce);
-    socket
-        .send_to(&request, address)
-        .await
-        .map_err(|_| crate::error::internal("Roughtime source unavailable"))?;
-    let mut response = vec![0u8; config::INTERNAL_TIME_ATTEST_MAX_ROUGHTIME_RESPONSE_BYTES];
-    let (length, source) = socket
-        .recv_from(&mut response)
-        .await
-        .map_err(|_| crate::error::internal("Roughtime source unavailable"))?;
-    if !addresses.contains(&source) {
-        return Err(crate::error::internal("Roughtime response source mismatch"));
-    }
-    response.truncate(length);
-    let verified = roughtime::verify_response(&response, &nonce, config.roughtime_public_key())
+        .map_err(|_| roughtime_unavailable())?;
+    let public_key: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(config.roughtime_public_key())
+        .map_err(|_| crate::error::internal("Roughtime verification failed"))?
+        .try_into()
         .map_err(|_| crate::error::internal("Roughtime verification failed"))?;
-    Ok(RoughtimeObservation {
-        midpoint_us: verified.midpoint_micros,
-        radius_us: u64::from(verified.radius_micros),
-        verified: true,
-        nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce.as_bytes()),
-        response_b64: base64::engine::general_purpose::STANDARD.encode(response),
+    let request = roughtime::Request::random(roughtime::Protocol::Google, &public_key)
+        .map_err(|_| crate::error::internal("Roughtime nonce generation failed"))?;
+    socket
+        .send_to(request.packet(), address)
+        .await
+        .map_err(|_| roughtime_unavailable())?;
+    Ok(RoughtimeRequest {
+        socket,
+        addresses,
+        request,
+        public_key,
     })
+}
+
+async fn exchange_roughtime(
+    config: &EffectiveTimeAttestationConfig,
+    deadline: tokio::time::Instant,
+) -> Result<RoughtimeObservation, DynError> {
+    let sent = tokio::time::timeout_at(deadline, send_roughtime_request(config))
+        .await
+        .map_err(|_| roughtime_unavailable())??;
+    let mut response = vec![0u8; config::INTERNAL_TIME_ATTEST_MAX_ROUGHTIME_RESPONSE_BYTES];
+    let mut failure = roughtime_unavailable();
+    loop {
+        let Ok(received) =
+            tokio::time::timeout_at(deadline, sent.socket.recv_from(&mut response)).await
+        else {
+            return Err(failure);
+        };
+        let (length, source) = received.map_err(|_| roughtime_unavailable())?;
+        if !sent.addresses.contains(&source) {
+            continue;
+        }
+        let candidate = &response[..length];
+        match roughtime::verify_response(&sent.request, candidate, &sent.public_key) {
+            Ok(verified) => {
+                return Ok(RoughtimeObservation {
+                    midpoint_us: verified.midpoint_micros,
+                    radius_us: verified.radius_micros,
+                    verified: true,
+                    nonce_b64: base64::engine::general_purpose::STANDARD
+                        .encode(sent.request.nonce()),
+                    response_b64: base64::engine::general_purpose::STANDARD.encode(candidate),
+                });
+            }
+            Err(_) => failure = crate::error::internal("Roughtime verification failed"),
+        }
+    }
 }
 
 fn signed_add(value: u64, delta: i64) -> u64 {
@@ -385,6 +435,338 @@ fn signed_add(value: u64, delta: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod roughtime_udp {
+        use super::*;
+        use tokio::net::UdpSocket;
+
+        const MIDPOINT_US: u64 = 1_800_000_000_123_456;
+        const RADIUS_US: u32 = 1_234_567;
+
+        fn message(mut fields: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+            fields.sort_by_key(|(tag, _)| u32::from_le_bytes(*tag));
+            let mut packet = u32::try_from(fields.len()).unwrap().to_le_bytes().to_vec();
+            let mut offset = 0u32;
+            for (_, value) in fields.iter().take(fields.len() - 1) {
+                offset += u32::try_from(value.len()).unwrap();
+                packet.extend_from_slice(&offset.to_le_bytes());
+            }
+            for (tag, _) in &fields {
+                packet.extend_from_slice(tag);
+            }
+            for (_, value) in fields {
+                packet.extend(value);
+            }
+            packet
+        }
+
+        fn key(seed: u8) -> botan::Privkey {
+            botan::Privkey::load_ed25519(&[seed; 32]).unwrap()
+        }
+
+        fn public_key(seed: u8) -> Vec<u8> {
+            key(seed).pubkey().unwrap().get_ed25519_key().unwrap()
+        }
+
+        fn sign(seed: u8, context: &[u8], payload: &[u8]) -> Vec<u8> {
+            let private = key(seed);
+            let mut signer = botan::Signer::new(&private, "Pure").unwrap();
+            signer.update(context).unwrap();
+            signer.update(payload).unwrap();
+            signer
+                .finish(&mut crate::core::crypto::new_rng().unwrap())
+                .unwrap()
+        }
+
+        fn signed_response(nonce: &[u8], midpoint: u64) -> Vec<u8> {
+            let mut hash = botan::HashFunction::new("SHA-512").unwrap();
+            hash.update(&[0]).unwrap();
+            hash.update(nonce).unwrap();
+            let root = hash.finish().unwrap();
+            let delegation = message(vec![
+                (*b"PUBK", public_key(8)),
+                (*b"MINT", 0u64.to_le_bytes().to_vec()),
+                (*b"MAXT", u64::MAX.to_le_bytes().to_vec()),
+            ]);
+            let certificate = message(vec![
+                (
+                    *b"SIG\0",
+                    sign(7, b"RoughTime v1 delegation signature--\0", &delegation),
+                ),
+                (*b"DELE", delegation),
+            ]);
+            let reply = message(vec![
+                (*b"RADI", RADIUS_US.to_le_bytes().to_vec()),
+                (*b"MIDP", midpoint.to_le_bytes().to_vec()),
+                (*b"ROOT", root),
+            ]);
+            message(vec![
+                (
+                    *b"SIG\0",
+                    sign(8, b"RoughTime v1 response signature\0", &reply),
+                ),
+                (*b"SREP", reply),
+                (*b"CERT", certificate),
+                (*b"INDX", 0u32.to_le_bytes().to_vec()),
+                (*b"PATH", Vec::new()),
+            ])
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            None,
+            Nonce,
+            Key,
+            Signature,
+            Malformed,
+            Truncated,
+            Oversized,
+            Source,
+            Spoofed,
+            BeforeFloor,
+        }
+
+        async fn exchange(
+            socket: UdpSocket,
+            fault: Fault,
+        ) -> (
+            Result<RoughtimeObservation, DynError>,
+            Vec<u8>,
+            Vec<u8>,
+            EffectiveTimeAttestationConfig,
+        ) {
+            let mut config = EffectiveTimeAttestationConfig::defaults();
+            config.roughtime_server = socket.local_addr().unwrap().to_string();
+            config.roughtime_public_key = base64::engine::general_purpose::STANDARD
+                .encode(public_key(if matches!(fault, Fault::Key) { 9 } else { 7 }));
+            let server = async {
+                let mut packet = vec![0u8; 2048];
+                let (len, source) = socket.recv_from(&mut packet).await.unwrap();
+                packet.truncate(len);
+                assert_eq!(packet.len(), 1024);
+                assert_eq!(
+                    &packet[..16],
+                    &[
+                        2, 0, 0, 0, 64, 0, 0, 0, b'N', b'O', b'N', b'C', b'P', b'A', b'D', 255
+                    ]
+                );
+                let nonce = packet[16..80].to_vec();
+                let mut signed_nonce = nonce.clone();
+                if matches!(fault, Fault::Nonce) {
+                    signed_nonce[0] ^= 1;
+                }
+                let midpoint = if matches!(fault, Fault::BeforeFloor) {
+                    1_700_000_000_000_000
+                } else {
+                    MIDPOINT_US
+                };
+                let mut response = signed_response(&signed_nonce, midpoint);
+                match fault {
+                    Fault::Signature => response[40] ^= 1,
+                    Fault::Malformed => response = b"not a Roughtime response".to_vec(),
+                    Fault::Truncated => {
+                        response.pop();
+                    }
+                    Fault::Oversized => {
+                        response =
+                            vec![0; config::INTERNAL_TIME_ATTEST_MAX_ROUGHTIME_RESPONSE_BYTES + 1]
+                    }
+                    _ => {}
+                }
+                if matches!(fault, Fault::Source) {
+                    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    other.send_to(b"foreign datagram", source).await.unwrap();
+                }
+                if matches!(fault, Fault::Spoofed) {
+                    socket.send_to(b"spoofed datagram", source).await.unwrap();
+                }
+                socket.send_to(&response, source).await.unwrap();
+                (nonce, response)
+            };
+            let (result, (nonce, response)) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    exchange_roughtime(
+                        &config,
+                        tokio::time::Instant::now() + Duration::from_millis(250)
+                    ),
+                    server
+                )
+            })
+            .await
+            .expect("local Roughtime exchange timed out");
+            (result, nonce, response, config)
+        }
+
+        async fn successful_exchange(socket: UdpSocket) {
+            let (result, nonce, response, config) = exchange(socket, Fault::None).await;
+            let observation = result.unwrap();
+            assert!(observation.verified);
+            assert_eq!(observation.midpoint_us, MIDPOINT_US);
+            assert_eq!(observation.radius_us, u64::from(RADIUS_US));
+            assert_eq!(nonce.len(), 64);
+            let base64 = base64::engine::general_purpose::STANDARD;
+            assert_eq!(base64.decode(&observation.nonce_b64).unwrap(), nonce);
+            assert_eq!(base64.decode(&observation.response_b64).unwrap(), response);
+            let nts = || NtsObservation {
+                offset_us: 0,
+                round_trip_us: 1,
+                authenticated: true,
+            };
+            let output = evaluate_time_attestation(
+                MIDPOINT_US,
+                MIDPOINT_US,
+                &config,
+                nts(),
+                observation.clone(),
+            );
+            assert!(output_is_acceptable(&output));
+            let output = serde_json::to_value(output).unwrap();
+            assert_eq!(
+                output["sources"]["roughtime"]["midpoint_us"],
+                MIDPOINT_US.to_string()
+            );
+            assert_eq!(
+                output["sources"]["roughtime"]["radius_us"],
+                RADIUS_US.to_string()
+            );
+            let mut config = config;
+            config.max_roughtime_radius_ms = u64::from(RADIUS_US / 1000);
+            assert!(!output_is_acceptable(&evaluate_time_attestation(
+                MIDPOINT_US,
+                MIDPOINT_US,
+                &config,
+                nts(),
+                observation
+            )));
+        }
+
+        #[tokio::test]
+        async fn roughtime_udp_preserves_google_evidence_and_policy() {
+            successful_exchange(UdpSocket::bind("127.0.0.1:0").await.unwrap()).await;
+        }
+
+        #[tokio::test]
+        async fn roughtime_udp_ipv6_preserves_google_evidence() {
+            match UdpSocket::bind("[::1]:0").await {
+                Ok(socket) => successful_exchange(socket).await,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                    ) => {}
+                Err(err) => panic!("IPv6 bind failed: {err}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn roughtime_udp_rejects_unverified_responses_without_details() {
+            for fault in [
+                Fault::Nonce,
+                Fault::Key,
+                Fault::Signature,
+                Fault::Malformed,
+                Fault::Truncated,
+                Fault::Oversized,
+                Fault::BeforeFloor,
+            ] {
+                let (result, _, _, _) =
+                    exchange(UdpSocket::bind("127.0.0.1:0").await.unwrap(), fault).await;
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Roughtime verification failed",
+                    "{fault:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn roughtime_udp_skips_foreign_and_unverified_datagrams() {
+            for fault in [Fault::Source, Fault::Spoofed] {
+                let (result, _, response, _) =
+                    exchange(UdpSocket::bind("127.0.0.1:0").await.unwrap(), fault).await;
+                let observation = result.unwrap();
+                assert!(observation.verified, "{fault:?}");
+                assert_eq!(observation.midpoint_us, MIDPOINT_US, "{fault:?}");
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&observation.response_b64)
+                        .unwrap(),
+                    response,
+                    "{fault:?}"
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn roughtime_udp_foreign_sources_alone_reach_internal_deadline() {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut config = EffectiveTimeAttestationConfig::defaults();
+            config.roughtime_server = socket.local_addr().unwrap().to_string();
+            let server = async {
+                let mut packet = [0; 2048];
+                let (_, source) = socket.recv_from(&mut packet).await.unwrap();
+                let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                other.send_to(b"foreign datagram", source).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                tokio::time::timeout(
+                    Duration::from_secs(2 * config::INTERNAL_TIME_ATTEST_TIMEOUT_SEC),
+                    query_roughtime(&config)
+                ),
+                server
+            );
+            assert_eq!(
+                result
+                    .expect("query_roughtime must enforce its own deadline")
+                    .unwrap_err()
+                    .to_string(),
+                "Roughtime source unavailable"
+            );
+        }
+
+        #[test]
+        fn roughtime_google_verifier_enforces_the_new_static_floor() {
+            let floor_us = 1_797_292_800_000_000;
+            assert_eq!(roughtime::floor::EFFECTIVE_FLOOR_SECS, floor_us / 1_000_000);
+            let public_key: [u8; 32] = public_key(7).try_into().unwrap();
+            let request =
+                roughtime::Request::new(roughtime::Protocol::Google, &[42; 64], &public_key);
+            assert!(
+                roughtime::verify_response(
+                    &request,
+                    &signed_response(request.nonce(), floor_us - 1),
+                    &public_key,
+                )
+                .is_err()
+            );
+            let verified = roughtime::verify_response(
+                &request,
+                &signed_response(request.nonce(), floor_us),
+                &public_key,
+            )
+            .unwrap();
+            assert_eq!(verified.midpoint_micros, floor_us);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn roughtime_udp_retains_caller_deadline() {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut config = EffectiveTimeAttestationConfig::defaults();
+            config.roughtime_server = socket.local_addr().unwrap().to_string();
+            let server = async {
+                let mut packet = [0; 2048];
+                socket.recv_from(&mut packet).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                tokio::time::timeout(
+                    Duration::from_secs(config::INTERNAL_TIME_ATTEST_TIMEOUT_SEC - 1),
+                    query_roughtime(&config)
+                ),
+                server
+            );
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn nts_source_errors_preserve_the_stage_server_and_cause() {
@@ -608,6 +990,26 @@ mod tests {
         assert_eq!(
             duration_to_us(Duration::from_micros(18_400)).unwrap(),
             18_400
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network access to Cloudflare Roughtime"]
+    async fn cloudflare_roughtime_smoke_test() {
+        let observation = tokio::time::timeout(
+            Duration::from_secs(config::INTERNAL_TIME_ATTEST_TIMEOUT_SEC),
+            query_roughtime(&EffectiveTimeAttestationConfig::defaults()),
+        )
+        .await
+        .expect("Cloudflare Roughtime must answer before the deadline")
+        .expect("Cloudflare Roughtime must return verified evidence");
+        assert!(observation.verified);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(observation.nonce_b64)
+                .unwrap()
+                .len(),
+            64
         );
     }
 
