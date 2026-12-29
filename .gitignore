@@ -33,5 +33,6 @@ tests/performance/local/results/
 /zap-results/
 logs/
 
+
 # exception
 !fuzz/seeds/fuzz_routes_permissions/routes.json
