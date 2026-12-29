@@ -777,9 +777,9 @@ operation's retry semantics permit it (Rule 24).
 
 **In Vectis**: all HTTP clients have a deadline and perform no automatic
 retries. The CLI defaults to 30 seconds and is configurable through
-`VECTIS_TIMEOUT_SECONDS`; node-to-node and final-app calls share a fixed
-10-second deadline defined by the internal `INTERNAL_HTTP_TIMEOUT_SEC`
-constant. Remote delivery failures map to a dedicated error category (Rule 22).
+`VECTIS_TIMEOUT_SECONDS`. Node-to-node and final-app calls share a fixed
+30-second deadline defined by the internal `INTERNAL_HTTP_TIMEOUT_SEC` constant.
+Remote delivery failures map to a dedicated error category (Rule 22).
 
 ### Rule 28 — Shut down gracefully, within a bounded grace period
 
@@ -796,9 +796,10 @@ within the grace period must have documented retry or reconciliation semantics
 (Rule 24).
 
 **In Vectis**: `io/http/app.rs` listens for SIGTERM and Ctrl-C in both modes.
-HTTP and HTTPS share one `axum_server::Handle` shutdown path with a 10-second
-grace period defined by the internal `INTERNAL_HTTP_GRACE_SEC` constant. The
-limit is intentionally not configurable through environment or signed config.
+HTTP and HTTPS share one `axum_server::Handle` shutdown path with a fixed
+30-second grace period for in-flight requests, defined by the internal
+`INTERNAL_HTTP_GRACE_SEC` constant. Audit shutdown follows the server shutdown
+and runs outside that grace period.
 
 ## 6. Security Defaults
 
@@ -943,10 +944,14 @@ infrastructure.
 **Rust note**: encode the safe state in `Default` impls and config
 constructors; deny-by-default `match` arms for authorization decisions.
 
-**In Vectis**: HTTPS is the only mode — there is no plaintext listener to
-leave on; permissions are allowlists, so anything not granted is denied;
-`VECTIS_TLS_SKIP_VERIFY` is the canonical escape hatch — explicit opt-in, a
-self-describing name, and the node logs a warning while it is active.
+**In Vectis**: `VECTIS_MODE=dev` is the default. It uses HTTP and the server
+logs a startup warning that TLS is disabled. `VECTIS_MODE=prod` uses HTTPS
+and requires a server certificate and key. The selected transport applies to
+the server listener, node-to-node calls, and final-app delivery. Permissions
+are allowlists with deny-by-default authorization. `VECTIS_TLS_SKIP_VERIFY`
+defaults to `false`. In `prod`, enabling it disables outbound HTTPS
+certificate verification and logs a warning.
+[Transport configuration](ENV.md#http)
 
 ### Rule 35 — Fix the class, not the instance
 

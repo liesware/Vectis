@@ -159,6 +159,26 @@ room for the AEAD tag, nonce, AAD, and compact JSON so that the returned
 artifact remains below the 2 MiB request limit when submitted to
 `/symmetric/decrypt`, including with `ChaCha20Poly1305`.
 
+### AES-GCM Usage per Key
+
+**Known limitation.** Vectis symmetric message encryption uses random 96-bit
+nonces with AES-GCM. For this construction, NIST limits authenticated encryption
+to **2³² invocations per key**, summed across every instance and encryption
+path that uses the same key. [NIST SP 800-38D, Section 8.3](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=51288#page=29)
+
+Vectis provides no per-key invocation counter, threshold alert, or enforced cap
+for symmetric message encryption. `POST /symmetric/encrypt/{kid}` without a
+subject and local re-encryption for `POST /message` share the same budget when
+they use the same operational symmetric key. [`internal_key`](../src/ops/message.rs#L232) · [`encrypt_local_message`](../src/ops/message.rs#L1167)
+
+Operators who select AES-GCM must track total encryptions across nodes and
+rotate to fresh key material before reaching the limit. Local delivery can
+still re-encrypt with a `retired` recipient key, so move that traffic to the new
+key as part of rotation. [`prepare_receive_message`](../src/ops/message.rs#L454)
+
+The default `hybrid-performance-v1` profile uses XChaCha20-Poly1305 with a
+192-bit nonce. [`crypto_profile`](../src/ops/keys.rs#L1444) · [`symmetric_cipher`](../src/core/crypto.rs#L216)
+
 ## Storage
 
 ### Subject Keys

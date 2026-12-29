@@ -530,21 +530,26 @@ impl PostgresStorage {
     }
 
     pub async fn delete_subject(&self, kid: &str, subject: &str) -> Result<(), DynError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM tokens WHERE kid = $1 AND subject = $2")
-            .bind(kid)
-            .bind(subject)
-            .execute(&mut *tx)
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         let result = sqlx::query("DELETE FROM subjects WHERE kid = $1 AND subject = $2")
             .bind(kid)
             .bind(subject)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
         if result.rows_affected() == 0 {
             return Err(crate::error::not_found("subject not found"));
         }
+
+        // The separate statement sees tokens committed while the subject deletion waited on a writer.
+        sqlx::query("DELETE FROM tokens WHERE kid = $1 AND subject = $2")
+            .bind(kid)
+            .bind(subject)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1014,6 +1019,158 @@ async fn validate_primary_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    async fn subject_delete_fixture() -> (PostgresStorage, SubjectRow) {
+        let dsn = std::env::var("VECTIS_TEST_POSTGRES_DSN").expect("test DSN required");
+        let db = PostgresStorage::new(&dsn).await.unwrap();
+        let row = SubjectRow {
+            kid: hex::encode(crate::core::crypto::random_bytes(32).unwrap()),
+            subject: "a".repeat(64),
+            seed: "AAAAAAAAAAAAAAAAAAAAAA==.AAAAAAAAAAAAAAAA.AA==".to_owned(),
+        };
+        assert!(db.save_subject(&row).await.unwrap());
+        (db, row)
+    }
+
+    async fn wait_for_blocked_session(pool: &PgPool, blocker_pid: i32) -> i32 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiter = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'
+                       AND $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker_pid)
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+                if let Some(pid) = waiter {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no session waited on PostgreSQL backend {blocker_pid}"))
+    }
+
+    async fn assert_subject_purged(db: &PostgresStorage, row: &SubjectRow) {
+        assert!(!db.subject_exists(&row.kid, &row.subject).await.unwrap());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tokens WHERE kid = $1 AND subject = $2")
+                .bind(&row.kid)
+                .bind(&row.subject)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0, "subject tokens survived deletion");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires VECTIS_TEST_POSTGRES_DSN and the Vectis schema in a test database"]
+    async fn postgres_subject_delete_purges_concurrent_write() {
+        let (db, row) = subject_delete_fixture().await;
+        // Hold a write transaction open at the point where encode would commit.
+        let mut writer = db.pool.begin().await.unwrap();
+        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let seed: String = sqlx::query_scalar(
+            "SELECT seed FROM subjects WHERE kid = $1 AND subject = $2 FOR SHARE",
+        )
+        .bind(&row.kid)
+        .bind(&row.subject)
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+        assert_eq!(seed, row.seed);
+        sqlx::query(
+            "INSERT INTO tokens (kid, hashid, data, subject) VALUES ($1, 'concurrent', 'data', $2)",
+        )
+        .bind(&row.kid)
+        .bind(&row.subject)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+
+        let (deleted, ()) = tokio::join!(db.delete_subject(&row.kid, &row.subject), async {
+            wait_for_blocked_session(&db.pool, writer_pid).await;
+            writer.commit().await.unwrap();
+        });
+        deleted.unwrap();
+        assert_subject_purged(&db, &row).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires VECTIS_TEST_POSTGRES_DSN and the Vectis schema in a test database"]
+    async fn postgres_subject_delete_rejects_waiting_writes() {
+        for batch in [false, true] {
+            let (db, row) = subject_delete_fixture().await;
+            db.save_token_for_subject(
+                &row.kid,
+                "existing",
+                "data",
+                Some(&row.subject),
+                Some(&row.seed),
+            )
+            .await
+            .unwrap();
+            // Pause the purge on an existing token while the subject deletion holds its lock.
+            let mut holder = db.pool.begin().await.unwrap();
+            let holder_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+            let locked = sqlx::query("DELETE FROM tokens WHERE kid = $1 AND hashid = 'existing'")
+                .bind(&row.kid)
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            assert_eq!(locked.rows_affected(), 1);
+
+            let (deleted, written) =
+                tokio::join!(db.delete_subject(&row.kid, &row.subject), async {
+                    let deleter_pid = wait_for_blocked_session(&db.pool, holder_pid).await;
+                    let write = async {
+                        if batch {
+                            let record = TokenRow {
+                                kid: row.kid.clone(),
+                                hashid: "waiting".to_owned(),
+                                data: "data".to_owned(),
+                                subject: Some(row.subject.clone()),
+                            };
+                            let guard = super::super::SubjectWriteGuard {
+                                kid: row.kid.clone(),
+                                subject: row.subject.clone(),
+                                seed: zeroize::Zeroizing::new(row.seed.clone()),
+                            };
+                            db.save_tokens_batch_guarded(&[record], &[guard]).await
+                        } else {
+                            db.save_token_for_subject(
+                                &row.kid,
+                                "waiting",
+                                "data",
+                                Some(&row.subject),
+                                Some(&row.seed),
+                            )
+                            .await
+                            .map(|_| ())
+                        }
+                    };
+                    let (written, ()) = tokio::join!(write, async {
+                        wait_for_blocked_session(&db.pool, deleter_pid).await;
+                        holder.rollback().await.unwrap();
+                    });
+                    written
+                });
+            deleted.unwrap();
+            let error = written.unwrap_err();
+            assert!(crate::error::is_not_found(error.as_ref()), "{error}");
+            assert_subject_purged(&db, &row).await;
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires VECTIS_TEST_POSTGRES_DSN and the Vectis schema in a test database"]
